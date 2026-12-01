@@ -301,7 +301,7 @@ fn inspect_applies_requested_checks_to_presentations() {
     assert!(report["inspect"]["issues"].is_array(), "presentations expose rule-check findings");
 
     let error = Office::new().inspect(&path, Some(&["no-such-check".to_owned()])).expect_err("unknown check");
-    assert!(error.message().contains("unknown check"), "unexpected error: {}", error.message());
+    assert_eq!(error.code(), "session/argument-invalid", "unexpected error: {}", error.message());
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -1824,7 +1824,7 @@ fn publish_refuses_existing_target_and_leaves_it_untouched() {
     let target = dir.join("page-1.svg");
     fs::write(&target, b"<svg>old</svg>").expect("seed target");
 
-    let error = publish_output(&target, b"<svg>new</svg>", false, "unwritable").expect_err("a same-name target is refused");
+    let error = publish_output(&target, b"<svg>new</svg>", false, WriteFailureCode::Unwritable).expect_err("a same-name target is refused");
     assert_eq!(error.code(), "target-exists");
     assert_eq!(fs::read(&target).expect("read back"), b"<svg>old</svg>", "the refused publish must not touch the target");
     let entries: Vec<PathBuf> = fs::read_dir(&dir).expect("read dir").map(|entry| entry.expect("entry").path()).collect();
@@ -1840,7 +1840,7 @@ fn publish_replaces_existing_target_when_overwrite_is_allowed() {
     let target = dir.join("notes.txt");
     fs::write(&target, b"old text").expect("seed target");
 
-    publish_output(&target, b"new text", true, "output-unwritable").expect("overwrite publish");
+    publish_output(&target, b"new text", true, WriteFailureCode::OutputUnwritable).expect("overwrite publish");
     assert_eq!(fs::read(&target).expect("read back"), b"new text");
     let entries: Vec<PathBuf> = fs::read_dir(&dir).expect("read dir").map(|entry| entry.expect("entry").path()).collect();
     assert_eq!(entries, vec![target.clone()], "the rename leaves no staging file behind");
@@ -1875,8 +1875,8 @@ fn concurrent_publish_contends_on_one_fresh_target() {
     let first = dir.join("shared.md");
     let second = first.clone();
 
-    let winner = std::thread::spawn(move || publish_output(&first, b"first-payload", false, "unwritable"));
-    let loser = std::thread::spawn(move || publish_output(&second, b"second-payload", false, "unwritable"));
+    let winner = std::thread::spawn(move || publish_output(&first, b"first-payload", false, WriteFailureCode::Unwritable));
+    let loser = std::thread::spawn(move || publish_output(&second, b"second-payload", false, WriteFailureCode::Unwritable));
     let outcomes = [winner.join().expect("thread"), loser.join().expect("thread")];
 
     assert_eq!(outcomes.iter().filter(|outcome| outcome.is_ok()).count(), 1, "exactly one publisher claims a fresh same-name target");

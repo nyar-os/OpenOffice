@@ -420,6 +420,8 @@ With more than one path, `render` writes into `<out-dir>/<source stem>/` and ret
 
 Codes are exposed to library callers (`OfficeError::code` and `OfficeError::params`) and in batch `results[].code`. The CLI prints `open-office: <code>: <message>` on stderr, and every batch failure entry carries `params` with the typed parameters of the code, `null` when there are none.
 
+Suite-level failures are built only through typed constructors (`OfficeError::not_found`, `OfficeError::invalid_pages`, `OfficeError::target_exists`, ...), so a call site cannot pick a code string. `publish_output` takes `WriteFailureCode`, which fixes whether a write failure reports `unwritable` or `output-unwritable`.
+
 A failure raised inside one of the four engines is forwarded with that engine's own stable code and parameters, exactly as the individual product would report them (`io/read`, `session/argument-invalid`, ...). The suite never re-labels an engine failure with a generic `runtime`, `conversion-failed` or `replace-failed` code. The codes below belong to the suite's own routing and guardrail checks.
 
 | Code | Cause |
@@ -435,7 +437,9 @@ A failure raised inside one of the four engines is forwarded with that engine's 
 | `invalid-query` | `--text` or `--find` was empty. |
 | `kind-mismatch` | `compare` was given two documents from different families. |
 | `invalid-pages` | A page range is empty, malformed, zero, reversed, duplicated or beyond the page count. |
-| `output-unwritable` | The output directory cannot be created, or the PDF text target cannot be written. |
+| `unwritable` | A single `--out` render target cannot be written. |
+| `output-unwritable` | The output directory cannot be created, or a converted document or PDF text target cannot be written. |
+| `io/write` | Rebuilding a PDF for in-place replacement cannot be written. |
 | `usage` | Generic usage failure with no more specific code. |
 | `runtime` | Generic runtime failure with no more specific code. |
 

@@ -65,16 +65,15 @@ impl Kind {
     pub fn of_path(path: &Path) -> Result<Self, OfficeError> {
         let extension = path.extension().and_then(|value| value.to_str()).unwrap_or_default().to_ascii_lowercase();
         if extension.is_empty() {
-            return Err(OfficeError::runtime(format!("{} has no file extension", path.display())).with_code("missing-extension"));
+            return Err(OfficeError::missing_extension(format!("{} has no file extension", path.display())));
         }
         [Self::Word, Self::Excel, Self::Presentation, Self::Pdf]
             .into_iter()
             .find(|kind| kind.imports().contains(&extension.as_str()))
             .ok_or_else(|| {
-                OfficeError::runtime(format!(
+                OfficeError::unsupported_extension(format!(
                     "`{extension}` is not a word, workbook, presentation or PDF format in this build"
                 ))
-                .with_code("unsupported-extension")
             })
     }
 }
@@ -94,7 +93,7 @@ pub struct OfficeError {
 }
 
 impl OfficeError {
-    /// A caller mistake: unknown option, missing argument or unsupported target.
+    /// A caller mistake with no more specific code.
     pub fn usage(message: impl Into<String>) -> Self {
         Self { message: message.into(), usage: true, code: "usage".to_owned(), params: None }
     }
@@ -104,16 +103,99 @@ impl OfficeError {
         Self { message: message.into(), usage: false, code: "runtime".to_owned(), params: None }
     }
 
-    /// Refines the failure with a stable machine-readable code.
-    pub fn with_code(mut self, code: impl Into<String>) -> Self {
-        self.code = code.into();
-        self
+    /// Builds a failure whose code and usage flag are fixed by the caller's variant.
+    fn coded(message: impl Into<String>, usage: bool, code: &'static str) -> Self {
+        Self { message: message.into(), usage, code: code.to_owned(), params: None }
     }
 
-    /// Attaches the typed parameters that belong to the stable code.
-    pub fn with_params(mut self, params: Value) -> Self {
-        self.params = (!params.is_null()).then_some(params);
-        self
+    /// `missing-extension`: the path names no file extension.
+    pub fn missing_extension(message: impl Into<String>) -> Self {
+        Self::coded(message, false, "missing-extension")
+    }
+
+    /// `unsupported-extension`: the extension belongs to no routed family.
+    pub fn unsupported_extension(message: impl Into<String>) -> Self {
+        Self::coded(message, false, "unsupported-extension")
+    }
+
+    /// `not-found`: the addressed path does not exist.
+    pub fn not_found(message: impl Into<String>) -> Self {
+        Self::coded(message, false, "not-found")
+    }
+
+    /// `open-failed`: the platform opener could not start or exit cleanly.
+    pub fn open_failed(message: impl Into<String>) -> Self {
+        Self::coded(message, false, "open-failed")
+    }
+
+    /// `unreadable`: an existing path could not be read.
+    pub fn unreadable(message: impl Into<String>) -> Self {
+        Self::coded(message, false, "unreadable")
+    }
+
+    /// `unsupported-option`: an option does not apply to this document family.
+    pub fn unsupported_option(message: impl Into<String>) -> Self {
+        Self::coded(message, true, "unsupported-option")
+    }
+
+    /// `invalid-depth`: the outline depth argument is not a positive integer.
+    pub fn invalid_depth(message: impl Into<String>) -> Self {
+        Self::coded(message, true, "invalid-depth")
+    }
+
+    /// `kind-mismatch`: an operation received documents of different families.
+    pub fn kind_mismatch(message: impl Into<String>) -> Self {
+        Self::coded(message, true, "kind-mismatch")
+    }
+
+    /// `invalid-query`: a search or replacement query is empty.
+    pub fn invalid_query(message: impl Into<String>) -> Self {
+        Self::coded(message, true, "invalid-query")
+    }
+
+    /// `io/write`: publishing a rebuilt document failed.
+    pub fn io_write(message: impl Into<String>) -> Self {
+        Self::coded(message, false, "io/write")
+    }
+
+    /// `page-out-of-range`: the requested page is not in the presentation.
+    pub fn page_out_of_range(message: impl Into<String>) -> Self {
+        Self::coded(message, true, "page-out-of-range")
+    }
+
+    /// `unsupported-target`: the family has no route to the requested target.
+    pub fn unsupported_target(message: impl Into<String>) -> Self {
+        Self::coded(message, true, "unsupported-target")
+    }
+
+    /// `multiple-pages`: one output path cannot take several pages.
+    pub fn multiple_pages(message: impl Into<String>) -> Self {
+        Self::coded(message, true, "multiple-pages")
+    }
+
+    /// `unwritable`: a render output directory could not be prepared.
+    pub fn unwritable(message: impl Into<String>) -> Self {
+        Self::coded(message, false, "unwritable")
+    }
+
+    /// `invalid-pages`: a page selection is empty or malformed.
+    pub fn invalid_pages(message: impl Into<String>) -> Self {
+        Self::coded(message, true, "invalid-pages")
+    }
+
+    /// `target-exists`: the output is present and overwrite was not granted.
+    pub fn target_exists(message: impl Into<String>) -> Self {
+        Self::coded(message, false, "target-exists")
+    }
+
+    /// `output-unwritable`: a converted document could not be published.
+    pub fn output_unwritable(message: impl Into<String>) -> Self {
+        Self::coded(message, false, "output-unwritable")
+    }
+
+    /// `container-mismatch`: bytes do not match the container their extension names.
+    pub fn container_mismatch(message: impl Into<String>) -> Self {
+        Self::coded(message, false, "container-mismatch")
     }
 
     /// Human-readable detail, without the `open-office:` prefix.
@@ -192,7 +274,7 @@ impl EngineFailure for open_ppt_deck::ServiceError {
     }
 
     fn stable_params(&self) -> Option<Value> {
-        frozen_params(self.params())
+        frozen_params(&self.params_json())
     }
 }
 
@@ -320,7 +402,7 @@ impl Office {
     pub fn open(&self, path: &Path, print_only: bool) -> Result<Value, OfficeError> {
         let kind = Kind::of_path(path)?;
         if !path.exists() {
-            return Err(OfficeError::runtime(format!("{} does not exist", path.display())).with_code("not-found"));
+            return Err(OfficeError::not_found(format!("{} does not exist", path.display())));
         }
         let opener = default_opener();
         let mut report = json!({
@@ -344,15 +426,14 @@ impl Office {
             std::process::Command::new(opener).arg(path).status()
         }
         .map_err(|error| {
-            OfficeError::runtime(format!("cannot start {opener} for {}: {error}", path.display())).with_code("open-failed")
+            OfficeError::open_failed(format!("cannot start {opener} for {}: {error}", path.display()))
         })?;
         if !status.success() {
-            return Err(OfficeError::runtime(format!(
+            return Err(OfficeError::open_failed(format!(
                 "{opener} exited with {} for {}",
                 status.code().map_or_else(|| "a signal".to_owned(), |code| code.to_string()),
                 path.display()
-            ))
-            .with_code("open-failed"));
+            )));
         }
         report["opened"] = Value::Bool(true);
         Ok(report)
@@ -367,10 +448,10 @@ impl Office {
     pub fn probe(&self, path: &Path) -> Result<Value, OfficeError> {
         let bytes = fs::read(path).map_err(|error| {
             if error.kind() == std::io::ErrorKind::NotFound {
-                OfficeError::runtime(format!("{} does not exist", path.display())).with_code("not-found")
+                OfficeError::not_found(format!("{} does not exist", path.display()))
             }
             else {
-                OfficeError::runtime(format!("cannot read {}: {error}", path.display())).with_code("unreadable")
+                OfficeError::unreadable(format!("cannot read {}: {error}", path.display()))
             }
         })?;
         let extension = path.extension().and_then(|value| value.to_str()).map(str::to_ascii_lowercase);
@@ -570,13 +651,13 @@ impl Office {
     pub fn outline(&self, path: &Path, points: bool, depth: Option<u8>) -> Result<Value, OfficeError> {
         let kind = Kind::of_path(path)?;
         if points && kind != Kind::Presentation {
-            return Err(OfficeError::usage("`--points` only applies to presentations").with_code("unsupported-option"));
+            return Err(OfficeError::unsupported_option("`--points` only applies to presentations"));
         }
         if depth.is_some() && !matches!(kind, Kind::Word | Kind::Pdf) {
-            return Err(OfficeError::usage("`--depth` only applies to word documents and PDFs").with_code("unsupported-option"));
+            return Err(OfficeError::unsupported_option("`--depth` only applies to word documents and PDFs"));
         }
         if depth == Some(0) {
-            return Err(OfficeError::usage("`--depth` needs a positive integer").with_code("invalid-depth"));
+            return Err(OfficeError::invalid_depth("`--depth` needs a positive integer"));
         }
         verify_container(path, kind)?;
         let outline = match kind {
@@ -714,21 +795,20 @@ impl Office {
         let left_kind = Kind::of_path(left)?;
         let right_kind = Kind::of_path(right)?;
         if left_kind != right_kind {
-            return Err(OfficeError::usage(format!(
+            return Err(OfficeError::kind_mismatch(format!(
                 "`compare` needs two documents of the same family; the left is {}, the right is {}",
                 left_kind.label(),
                 right_kind.label()
-            ))
-            .with_code("kind-mismatch"));
+            )));
         }
         if points && notes {
-            return Err(OfficeError::usage("`--points` and `--notes` are mutually exclusive").with_code("unsupported-option"));
+            return Err(OfficeError::unsupported_option("`--points` and `--notes` are mutually exclusive"));
         }
         if points && left_kind != Kind::Presentation {
-            return Err(OfficeError::usage("`--points` only applies to presentations").with_code("unsupported-option"));
+            return Err(OfficeError::unsupported_option("`--points` only applies to presentations"));
         }
         if notes && left_kind != Kind::Presentation {
-            return Err(OfficeError::usage("`--notes` only applies to presentations").with_code("unsupported-option"));
+            return Err(OfficeError::unsupported_option("`--notes` only applies to presentations"));
         }
         let left_sections = self.outline_sections(left, depth, points, notes)?;
         let right_sections = self.outline_sections(right, depth, points, notes)?;
@@ -832,7 +912,7 @@ impl Office {
     /// page numbers are not tracked per hit.
     pub fn search(&self, path: &Path, query: &str, limit: Option<u32>) -> Result<Value, OfficeError> {
         if query.is_empty() {
-            return Err(OfficeError::usage("`--text` needs a non-empty query").with_code("invalid-query"));
+            return Err(OfficeError::invalid_query("`--text` needs a non-empty query"));
         }
         let kind = Kind::of_path(path)?;
         verify_container(path, kind)?;
@@ -884,7 +964,7 @@ impl Office {
             return Err(OfficeError::usage("at least one document is required"));
         }
         if query.is_empty() {
-            return Err(OfficeError::usage("`--text` needs a non-empty query").with_code("invalid-query"));
+            return Err(OfficeError::invalid_query("`--text` needs a non-empty query"));
         }
         let mut searched = 0;
         let mut failed = 0;
@@ -941,7 +1021,7 @@ impl Office {
     /// product's SDK, not to this command.
     pub fn replace(&self, path: &Path, find: &str, with: &str, options: &ReplaceOptions) -> Result<Value, OfficeError> {
         if find.is_empty() {
-            return Err(OfficeError::usage("`--find` needs a non-empty query").with_code("invalid-query"));
+            return Err(OfficeError::invalid_query("`--find` needs a non-empty query"));
         }
         let kind = Kind::of_path(path)?;
         verify_container(path, kind)?;
@@ -1025,10 +1105,9 @@ impl Office {
             }
             Kind::Presentation => {
                 if options.limit.is_some() {
-                    return Err(OfficeError::usage(
+                    return Err(OfficeError::unsupported_option(
                         "`--limit` applies to word documents and workbooks; the presentation engine replaces every match",
-                    )
-                    .with_code("unsupported-option"));
+                    ));
                 }
                 let mut loaded = load_deck(path)?;
                 let outcome = open_ppt_deck::edit::edit(
@@ -1069,16 +1148,14 @@ impl Office {
             }
             Kind::Pdf => {
                 if options.ignore_case {
-                    return Err(OfficeError::usage(
+                    return Err(OfficeError::unsupported_option(
                         "`--ignore-case` applies to word documents, workbooks and presentations; PDF runs are matched through the glyph codes of their own font",
-                    )
-                    .with_code("unsupported-option"));
+                    ));
                 }
                 if options.limit.is_some() {
-                    return Err(OfficeError::usage(
+                    return Err(OfficeError::unsupported_option(
                         "`--limit` applies to word documents and workbooks; the PDF engine rewrites every occurrence its fonts can address",
-                    )
-                    .with_code("unsupported-option"));
+                    ));
                 }
                 // The engine cannot write over its own input, and publishing a
                 // rebuilt document must not leave a half-written file behind:
@@ -1099,8 +1176,7 @@ impl Office {
                 else {
                     std::fs::rename(&staging, path).map_err(|error| {
                         let _ = std::fs::remove_file(&staging);
-                        OfficeError::runtime(format!("could not publish the rebuilt PDF at {}: {error}", path.display()))
-                            .with_code("io/write")
+                        OfficeError::io_write(format!("could not publish the rebuilt PDF at {}: {error}", path.display()))
                     })?;
                     (replaced, Value::Null, json!({ "format": "pdf", "report": report }))
                 }
@@ -1137,7 +1213,7 @@ impl Office {
             return Err(OfficeError::usage("at least one document is required"));
         }
         if find.is_empty() {
-            return Err(OfficeError::usage("`--find` needs a non-empty query").with_code("invalid-query"));
+            return Err(OfficeError::invalid_query("`--find` needs a non-empty query"));
         }
         let mut updated = 0;
         let mut failed = 0;
@@ -1191,8 +1267,7 @@ impl Office {
         let (revision, pages, losses, total) = match kind {
             Kind::Excel => {
                 if options.page.is_some() || options.pages.is_some() {
-                    return Err(OfficeError::usage("`--page` and `--pages` only apply to presentations")
-                        .with_code("unsupported-option"));
+                    return Err(OfficeError::unsupported_option("`--page` and `--pages` only apply to presentations"));
                 }
                 let opened = open_excel_workbook::open(path).map_err(engine)?;
                 let handle = handle_of(&opened)?;
@@ -1210,11 +1285,10 @@ impl Office {
             }
             Kind::Presentation => {
                 if options.sheet.is_some() {
-                    return Err(OfficeError::usage("`--sheet` only applies to workbooks").with_code("unsupported-option"));
+                    return Err(OfficeError::unsupported_option("`--sheet` only applies to workbooks"));
                 }
                 if options.page.is_some() && options.pages.is_some() {
-                    return Err(OfficeError::usage("`--page` and `--pages` are mutually exclusive")
-                        .with_code("unsupported-option"));
+                    return Err(OfficeError::unsupported_option("`--page` and `--pages` are mutually exclusive"));
                 }
                 let loaded = load_deck(path)?;
                 let report = open_ppt_deck::render(&loaded.deck).map_err(engine)?;
@@ -1223,11 +1297,10 @@ impl Office {
                 let pages = match (&options.page, options.pages.as_deref()) {
                     (Some(number), _) => {
                         let index = number.checked_sub(1).ok_or_else(|| {
-                            OfficeError::usage("`--page` starts at 1").with_code("page-out-of-range")
+                            OfficeError::page_out_of_range("`--page` starts at 1")
                         })? as usize;
                         let page = all.get(index).cloned().ok_or_else(|| {
-                            OfficeError::usage(format!("page {number} is outside this {total}-page presentation"))
-                                .with_code("page-out-of-range")
+                            OfficeError::page_out_of_range(format!("page {number} is outside this {total}-page presentation"))
                         })?;
                         vec![page]
                     }
@@ -1241,30 +1314,28 @@ impl Office {
                 (report.get("revision").cloned().unwrap_or(Value::Null), pages, losses, total)
             }
             Kind::Word | Kind::Pdf => {
-                return Err(OfficeError::usage(format!(
+                return Err(OfficeError::unsupported_target(format!(
                     "`render` supports workbooks and presentations; {} has no SVG renderer in this build",
                     kind.label()
-                ))
-                .with_code("unsupported-target"));
+                )));
             }
         };
         if options.out.is_some() && options.out_dir.is_some() {
-            return Err(OfficeError::usage("`--out` and `--out-dir` are mutually exclusive").with_code("unsupported-option"));
+            return Err(OfficeError::unsupported_option("`--out` and `--out-dir` are mutually exclusive"));
         }
         let mut written: Vec<String> = Vec::new();
         if let Some(out) = &options.out {
             if pages.len() != 1 {
-                return Err(OfficeError::usage(
+                return Err(OfficeError::multiple_pages(
                     "`--out` needs exactly one page; pass `--page <n>` to choose one of the presentation pages",
-                )
-                .with_code("multiple-pages"));
+                ));
             }
             write_svg(out, &pages[0], options.overwrite)?;
             written.push(out.display().to_string());
         }
         if let Some(dir) = &options.out_dir {
             fs::create_dir_all(dir).map_err(|error| {
-                OfficeError::runtime(format!("cannot create {}: {error}", dir.display())).with_code("unwritable")
+                OfficeError::unwritable(format!("cannot create {}: {error}", dir.display()))
             })?;
             for (offset, page) in pages.iter().enumerate() {
                 let number = page.get("index").and_then(Value::as_u64).unwrap_or(offset as u64) + 1;
@@ -1298,17 +1369,16 @@ impl Office {
             return Err(OfficeError::usage("at least one document is required"));
         }
         if options.out.is_some() {
-            return Err(OfficeError::usage(
+            return Err(OfficeError::unsupported_option(
                 "`--out` writes one page and cannot be combined with several documents; pass `--out-dir <dir>`",
-            )
-            .with_code("unsupported-option"));
+            ));
         }
         let out_dir = options
             .out_dir
             .as_ref()
             .ok_or_else(|| OfficeError::usage("`--out-dir <dir>` is required for several documents"))?;
         fs::create_dir_all(out_dir).map_err(|error| {
-            OfficeError::runtime(format!("cannot create {}: {error}", out_dir.display())).with_code("unwritable")
+            OfficeError::unwritable(format!("cannot create {}: {error}", out_dir.display()))
         })?;
 
         let mut rendered = 0;
@@ -1367,8 +1437,9 @@ impl Office {
         verify_container(path, kind)?;
         let selected = checks.filter(|names| !names.is_empty());
         if selected.is_some() && kind == Kind::Pdf {
-            return Err(OfficeError::usage("PDF files have no inspection rule checks; omit `--checks`")
-                .with_code("unsupported-option"));
+            return Err(OfficeError::unsupported_option(
+                "PDF files have no inspection rule checks; omit `--checks`",
+            ));
         }
         match kind {
             Kind::Word => {
@@ -1453,27 +1524,25 @@ impl Office {
         let kind = Kind::of_path(input)?;
         if let Some(pages) = &options.pages {
             if kind != Kind::Pdf {
-                return Err(OfficeError::usage("`--pages` only applies to PDF text conversions").with_code("unsupported-option"));
+                return Err(OfficeError::unsupported_option("`--pages` only applies to PDF text conversions"));
             }
             if pages.trim().is_empty() {
-                return Err(OfficeError::usage("`--pages` needs at least one page range").with_code("invalid-pages"));
+                return Err(OfficeError::invalid_pages("`--pages` needs at least one page range"));
             }
         }
         if !kind.exports().contains(&format.as_str()) {
-            return Err(OfficeError::usage(format!(
+            return Err(OfficeError::unsupported_target(format!(
                 "{} cannot be converted to `{format}`; supported targets: {}",
                 kind.label(),
                 kind.exports().join(", ")
-            ))
-            .with_code("unsupported-target"));
+            )));
         }
         verify_container(input, kind)?;
         if out.exists() && !overwrite {
-            return Err(OfficeError::runtime(format!(
+            return Err(OfficeError::target_exists(format!(
                 "{} already exists; pass --overwrite to replace it",
                 out.display()
-            ))
-            .with_code("target-exists"));
+            )));
         }
 
         let report = match kind {
@@ -1533,7 +1602,7 @@ impl Office {
         }
         fs::create_dir_all(out_dir)
             .map_err(|error| {
-                OfficeError::runtime(format!("cannot create {}: {error}", out_dir.display())).with_code("output-unwritable")
+                OfficeError::output_unwritable(format!("cannot create {}: {error}", out_dir.display()))
             })?;
 
         let mut converted = 0;
@@ -1827,11 +1896,10 @@ impl Office {
         let kind = Kind::of_path(path)?;
         verify_container(path, kind)?;
         if out.exists() && !overwrite {
-            return Err(OfficeError::runtime(format!(
+            return Err(OfficeError::target_exists(format!(
                 "{} already exists; pass --overwrite to replace it",
                 out.display()
-            ))
-            .with_code("target-exists"));
+            )));
         }
         let (format, losses) = match kind {
             Kind::Word => {
@@ -1851,17 +1919,17 @@ impl Office {
             Kind::Presentation => {
                 let loaded = load_deck(path)?;
                 let text = deck_text(&loaded.deck)?;
-                publish_output(out, text.as_bytes(), overwrite, "output-unwritable")?;
+                publish_output(out, text.as_bytes(), overwrite, WriteFailureCode::OutputUnwritable)?;
                 ("text", json!(loaded.losses))
             }
             Kind::Pdf => {
                 let report = open_pdf_core::extract_text(path).map_err(pdf_engine)?;
-                publish_output(out, report.markdown.as_bytes(), overwrite, "output-unwritable")?;
+                publish_output(out, report.markdown.as_bytes(), overwrite, WriteFailureCode::OutputUnwritable)?;
                 ("markdown", json!(report.losses))
             }
         };
         let bytes = fs::metadata(out)
-            .map_err(|error| OfficeError::runtime(format!("cannot read back {}: {error}", out.display())).with_code("output-unwritable"))?
+            .map_err(|error| OfficeError::output_unwritable(format!("cannot read back {}: {error}", out.display())))?
             .len();
         Ok(json!({
             "kind": kind.label(),
@@ -1889,7 +1957,7 @@ impl Office {
         }
         fs::create_dir_all(out_dir)
             .map_err(|error| {
-                OfficeError::runtime(format!("cannot create {}: {error}", out_dir.display())).with_code("output-unwritable")
+                OfficeError::output_unwritable(format!("cannot create {}: {error}", out_dir.display()))
             })?;
         let mut extracted = 0;
         let mut failed = 0;
@@ -1970,10 +2038,10 @@ fn trim_outline_items(items: &mut Value, depth: u8) {
 #[doc(hidden)]
 pub fn verify_container(path: &Path, kind: Kind) -> Result<(), OfficeError> {
     if !path.exists() {
-        return Err(OfficeError::runtime(format!("{} does not exist", path.display())).with_code("not-found"));
+        return Err(OfficeError::not_found(format!("{} does not exist", path.display())));
     }
     let bytes = fs::read(path)
-        .map_err(|error| OfficeError::runtime(format!("cannot read {}: {error}", path.display())).with_code("unreadable"))?;
+        .map_err(|error| OfficeError::unreadable(format!("cannot read {}: {error}", path.display())))?;
     let extension = path.extension().and_then(|value| value.to_str()).unwrap_or_default();
     let detection = detect_bytes(&bytes, Some(extension));
     let mismatch = match (kind, detection.container) {
@@ -1988,13 +2056,12 @@ pub fn verify_container(path: &Path, kind: Kind) -> Result<(), OfficeError> {
     if !mismatch {
         return Ok(());
     }
-    Err(OfficeError::runtime(format!(
+    Err(OfficeError::container_mismatch(format!(
         "{} is routed as {} by its extension, but {}",
         path.display(),
         kind.label(),
         detection.evidence
-    ))
-    .with_code("container-mismatch"))
+    )))
 }
 
 /// Finds one query in a presentation's slide text, tables and speaker notes.
@@ -2230,7 +2297,7 @@ fn extract_pdf_text(input: &Path, out: &Path, pages: Option<&str>, overwrite: bo
         }
         None => (open_pdf_core::extract_text(input).map_err(pdf_engine)?, None),
     };
-    publish_output(out, report.markdown.as_bytes(), overwrite, "output-unwritable")?;
+    publish_output(out, report.markdown.as_bytes(), overwrite, WriteFailureCode::OutputUnwritable)?;
     let mut summary = json!({
         "bytes": report.markdown.len(),
         "losses": report.losses,
@@ -2306,7 +2373,7 @@ fn temporary_pdf_path() -> PathBuf {
 }
 
 fn invalid_pages(message: impl Into<String>) -> OfficeError {
-    OfficeError::usage(message).with_code("invalid-pages")
+    OfficeError::invalid_pages(message)
 }
 
 /// A word-document handle that closes itself when the replace path leaves scope.
@@ -2337,14 +2404,31 @@ pub fn handle_of(opened: &Value) -> Result<u64, OfficeError> {
 
 fn write_svg(path: &Path, page: &Value, overwrite: bool) -> Result<(), OfficeError> {
     if path.exists() && !overwrite {
-        return Err(OfficeError::runtime(format!("{} already exists; pass --overwrite to replace it", path.display()))
-            .with_code("target-exists"));
+        return Err(OfficeError::target_exists(format!("{} already exists; pass --overwrite to replace it", path.display())));
     }
     let svg = page
         .get("svg")
         .and_then(Value::as_str)
         .ok_or_else(|| OfficeError::runtime("the engine returned no SVG for this page"))?;
-    publish_output(path, svg.as_bytes(), overwrite, "unwritable")
+    publish_output(path, svg.as_bytes(), overwrite, WriteFailureCode::Unwritable)
+}
+
+/// Which suite-level code a publish failure reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteFailureCode {
+    /// A render target could not be written.
+    Unwritable,
+    /// A converted document could not be written.
+    OutputUnwritable,
+}
+
+impl WriteFailureCode {
+    fn failure(self, message: String) -> OfficeError {
+        match self {
+            Self::Unwritable => OfficeError::unwritable(message),
+            Self::OutputUnwritable => OfficeError::output_unwritable(message),
+        }
+    }
 }
 
 /// Publishes output bytes atomically through `boost-fs`.
@@ -2354,16 +2438,16 @@ fn write_svg(path: &Path, page: &Value, overwrite: bool) -> Result<(), OfficeErr
 /// existing target is refused even if it appeared after the caller's own existence check; a failure
 /// before the destination is published removes the staging file.
 #[doc(hidden)]
-pub fn publish_output(path: &Path, bytes: &[u8], overwrite: bool, code: &str) -> Result<(), OfficeError> {
+pub fn publish_output(path: &Path, bytes: &[u8], overwrite: bool, code: WriteFailureCode) -> Result<(), OfficeError> {
     let options = boost_fs::PublishOptions {
         overwrite: if overwrite { boost_fs::OverwritePolicy::Replace } else { boost_fs::OverwritePolicy::RefuseExisting },
         ..Default::default()
     };
     boost_fs::publish_bytes_with_options(path, bytes, options).map_err(|error| {
         if error.kind() == std::io::ErrorKind::AlreadyExists {
-            OfficeError::runtime(format!("{} already exists; pass --overwrite to replace it", path.display())).with_code("target-exists")
+            OfficeError::target_exists(format!("{} already exists; pass --overwrite to replace it", path.display()))
         } else {
-            OfficeError::runtime(format!("cannot write {}: {error}", path.display())).with_code(code)
+            code.failure(format!("cannot write {}: {error}", path.display()))
         }
     })
 }
@@ -2443,7 +2527,7 @@ fn presentation_persist_format(extension: &str) -> Option<&'static str> {
 
 /// A routed extension that has no in-place replacement write-back route.
 fn unsupported_extension_route(extension: &str) -> OfficeError {
-    OfficeError::usage(format!("`.{extension}` has no in-place replacement route in this build")).with_code("unsupported-target")
+    OfficeError::unsupported_target(format!("`.{extension}` has no in-place replacement route in this build"))
 }
 
 /// Reads one numeric field from an engine stats object, defaulting to zero.
