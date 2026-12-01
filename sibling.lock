@@ -3,19 +3,19 @@
   "siblings": {
     "OpenWord": {
       "repo": "https://github.com/nyar-os/OpenWord",
-      "sha": "20b6b9a539d81464093fe442bf583b24316c02f5"
+      "sha": "2245912759a6ae68701f7dadc0d2e5d299b4c0d6"
     },
     "OpenExcel": {
       "repo": "https://github.com/nyar-os/OpenExcel",
-      "sha": "4fb7d2cd1e7ef30916ee48166b574834add7860b"
+      "sha": "024b03685be56614245bc517337d0eb3ba79489d"
     },
     "OpenPPT": {
       "repo": "https://github.com/nyar-os/OpenPPT",
-      "sha": "6a2a8cc49ac436f57269b73b623519029fd313ec"
+      "sha": "926b6f5173949fea82dab5464787d781b99684d5"
     },
     "OpenPDF": {
       "repo": "https://github.com/nyar-os/OpenPDF",
-      "sha": "dfc4042cd34cf010a9d05bbccf8d575f582f5671"
+      "sha": "6c18a848ba2bd1c947bf813e8d286d4d8e7ab470"
     }
   },
   "boost": {
