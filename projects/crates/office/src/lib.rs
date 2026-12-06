@@ -193,6 +193,20 @@ impl OfficeError {
         Self::coded(message, false, "output-unwritable")
     }
 
+    /// `losses-not-accepted`: a replacement would publish known fidelity loss.
+    pub fn losses_not_accepted(target: &Path, losses: Value, fidelity: Value) -> Self {
+        let message = format!(
+            "{} has unaccepted replacement losses; inspect params and pass --accept-losses to publish",
+            target.display()
+        );
+        Self {
+            message,
+            usage: false,
+            code: "losses-not-accepted".to_owned(),
+            params: Some(json!({ "target": target.display().to_string(), "losses": losses, "fidelity": fidelity })),
+        }
+    }
+
     /// `container-mismatch`: bytes do not match the container their extension names.
     pub fn container_mismatch(message: impl Into<String>) -> Self {
         Self::coded(message, false, "container-mismatch")
@@ -339,17 +353,82 @@ pub struct RenderOptions {
     pub overwrite: bool,
 }
 
-/// Options that narrow one `replace` request.
+/// Options that narrow one `replace` request and authorize its publication.
 ///
-/// Defaults replace case-sensitively and apply every match the document holds.
+/// The default is a preview: matches are counted, but no target is written.
+/// Set exactly one of `in_place`, `output` (single input) or `output_dir`
+/// (batch) to authorize a write. `dry_run` overrides every write authorization.
 #[derive(Debug, Clone, Default)]
 pub struct ReplaceOptions {
     /// Matches `find` regardless of case; the suite matches case by default.
     pub ignore_case: bool,
     /// Caps the replacements: per document for Word, per sheet for workbooks.
     pub limit: Option<u32>,
-    /// Counts matches without writing the changed document back to disk.
+    /// Counts matches without publishing the changed document.
     pub dry_run: bool,
+    /// Publishes over each original path; mutually exclusive with output selection.
+    pub in_place: bool,
+    /// One explicit output path for exactly one input.
+    pub output: Option<PathBuf>,
+    /// Output directory for a batch; each target keeps its source file name.
+    pub output_dir: Option<PathBuf>,
+    /// Replaces an existing output target when publication is authorized.
+    pub overwrite: bool,
+    /// Accepts non-empty engine `losses` or PDF `fidelity` arrays.
+    pub accept_losses: bool,
+}
+
+impl ReplaceOptions {
+    fn write_authorized(&self) -> bool {
+        !self.dry_run && (self.in_place || self.output.is_some() || self.output_dir.is_some())
+    }
+
+    fn validate(&self, inputs: &[PathBuf]) -> Result<(), OfficeError> {
+        if self.in_place && (self.output.is_some() || self.output_dir.is_some()) {
+            return Err(OfficeError::unsupported_option("`--in-place` cannot be combined with `--output` or `--out-dir`"));
+        }
+        if self.output.is_some() && self.output_dir.is_some() {
+            return Err(OfficeError::unsupported_option("`--output` and `--out-dir` are mutually exclusive"));
+        }
+        if self.output.is_some() && inputs.len() != 1 {
+            return Err(OfficeError::unsupported_option("`--output` is only valid for one input"));
+        }
+        if self.output_dir.is_some() && inputs.len() < 2 {
+            return Err(OfficeError::unsupported_option(
+                "`--out-dir` is only valid for multiple inputs; use `--output <file>` for one input",
+            ));
+        }
+        if let Some(output) = &self.output
+            && output.as_os_str().is_empty()
+        {
+            return Err(OfficeError::usage("`--output <file>` needs a non-empty path"));
+        }
+        if let Some(dir) = &self.output_dir
+            && dir.as_os_str().is_empty()
+        {
+            return Err(OfficeError::usage("`--out-dir <dir>` needs a non-empty path"));
+        }
+        Ok(())
+    }
+
+    fn target_for(&self, source: &Path, batch: bool) -> Result<Option<PathBuf>, OfficeError> {
+        if self.in_place {
+            return Ok(Some(source.to_path_buf()));
+        }
+        if let Some(output) = &self.output {
+            return Ok(Some(output.clone()));
+        }
+        if let Some(dir) = &self.output_dir {
+            let name = source.file_name().ok_or_else(|| {
+                OfficeError::usage(format!("{} has no file name for a batch output target", source.display()))
+            })?;
+            if !batch {
+                return Err(OfficeError::unsupported_option("`--out-dir` is only valid for multiple inputs"));
+            }
+            return Ok(Some(dir.join(name)));
+        }
+        Ok(None)
+    }
 }
 
 /// The four-engine inspector and converter.
@@ -415,19 +494,12 @@ impl Office {
             return Ok(report);
         }
         let status = if cfg!(windows) {
-            std::process::Command::new("cmd")
-                .arg("/C")
-                .arg("start")
-                .arg("")
-                .arg(path)
-                .status()
+            std::process::Command::new("cmd").arg("/C").arg("start").arg("").arg(path).status()
         }
         else {
             std::process::Command::new(opener).arg(path).status()
         }
-        .map_err(|error| {
-            OfficeError::open_failed(format!("cannot start {opener} for {}: {error}", path.display()))
-        })?;
+        .map_err(|error| OfficeError::open_failed(format!("cannot start {opener} for {}: {error}", path.display())))?;
         if !status.success() {
             return Err(OfficeError::open_failed(format!(
                 "{opener} exited with {} for {}",
@@ -691,12 +763,13 @@ impl Office {
             }
             Kind::Pdf => {
                 let report = open_pdf_core::inspect(path).map_err(pdf_engine)?;
-                let mut bookmarks = serde_json::to_value(&report.bookmarks)
-                    .map_err(|error| OfficeError::runtime(error.to_string()))?;
+                let mut bookmarks =
+                    serde_json::to_value(&report.bookmarks).map_err(|error| OfficeError::runtime(error.to_string()))?;
                 if let Some(depth) = depth
                     && let Some(entries) = bookmarks.as_array_mut()
                 {
-                    entries.retain(|entry| entry.get("depth").and_then(Value::as_u64).is_some_and(|value| value <= depth as u64));
+                    entries
+                        .retain(|entry| entry.get("depth").and_then(Value::as_u64).is_some_and(|value| value <= depth as u64));
                 }
                 json!({ "pages": report.pages, "bookmarks": bookmarks })
             }
@@ -836,13 +909,7 @@ impl Office {
     /// changes participate in the diff. With `notes`, each slide contributes
     /// one `Title · line` entry per non-empty speaker-note line (or the title
     /// alone when the slide has no notes), and the two modes never mix.
-    fn outline_sections(
-        &self,
-        path: &Path,
-        depth: Option<u8>,
-        points: bool,
-        notes: bool,
-    ) -> Result<Vec<String>, OfficeError> {
+    fn outline_sections(&self, path: &Path, depth: Option<u8>, points: bool, notes: bool) -> Result<Vec<String>, OfficeError> {
         let report = self.outline(path, points, depth)?;
         if points {
             let mut entries = Vec::new();
@@ -856,12 +923,7 @@ impl Office {
                     }
                     for point in slide_points {
                         if let Some(point) = point.as_str() {
-                            entries.push(if title.is_empty() {
-                                point.to_owned()
-                            }
-                            else {
-                                format!("{title} · {point}")
-                            });
+                            entries.push(if title.is_empty() { point.to_owned() } else { format!("{title} · {point}") });
                         }
                     }
                 }
@@ -885,12 +947,7 @@ impl Office {
                         continue;
                     }
                     for line in lines {
-                        entries.push(if title.is_empty() {
-                            line.to_owned()
-                        }
-                        else {
-                            format!("{title} · {line}")
-                        });
+                        entries.push(if title.is_empty() { line.to_owned() } else { format!("{title} · {line}") });
                     }
                 }
             }
@@ -995,7 +1052,12 @@ impl Office {
         Ok(json!({ "query": query, "searched": searched, "failed": failed, "results": results }))
     }
 
-    /// Replaces one query with new text inside one document, saved in place.
+    /// Replaces one query with new text and optionally publishes the document.
+    ///
+    /// The default previews without writing. `in_place` authorizes the original
+    /// path, `output` selects one separate target, and `dry_run` suppresses all
+    /// publication. Known export losses and PDF fidelity losses require
+    /// `accept_losses`; otherwise staging is discarded and no target changes.
     ///
     /// The request reaches the owning engine's own find-and-replace, so Word
     /// covers section titles, paragraphs, list items and table cells, workbooks
@@ -1014,12 +1076,22 @@ impl Office {
     /// a limited request on a deck or PDF is refused with `unsupported-option`
     /// instead of being ignored. The PDF engine also refuses `ignore_case`: a
     /// run is matched through the glyph codes of its own font, which carry no
-    /// case information the suite could fold. The write-back goes to the same
-    /// path the caller passed, so the caller must own that file; exchange
-    /// formats can drop engine-specific content and each loss is reported under
-    /// `saved.report`. Structured or scoped replacement belongs to the owning
-    /// product's SDK, not to this command.
+    /// case information the suite could fold. Exchange formats can drop
+    /// engine-specific content; each reported loss is checked before publish.
+    /// Structured or scoped replacement belongs to the owning product's SDK.
     pub fn replace(&self, path: &Path, find: &str, with: &str, options: &ReplaceOptions) -> Result<Value, OfficeError> {
+        options.validate(std::slice::from_ref(&path.to_path_buf()))?;
+        self.replace_one(path, find, with, options, false)
+    }
+
+    fn replace_one(
+        &self,
+        path: &Path,
+        find: &str,
+        with: &str,
+        options: &ReplaceOptions,
+        batch: bool,
+    ) -> Result<Value, OfficeError> {
         if find.is_empty() {
             return Err(OfficeError::invalid_query("`--find` needs a non-empty query"));
         }
@@ -1027,6 +1099,27 @@ impl Office {
         verify_container(path, kind)?;
         let extension = path.extension().and_then(|value| value.to_str()).unwrap_or_default().to_ascii_lowercase();
         let match_case = !options.ignore_case;
+        let selected_target = options.target_for(path, batch)?;
+        if let Some(destination) = &selected_target {
+            let output_extension =
+                destination.extension().and_then(|value| value.to_str()).unwrap_or_default().to_ascii_lowercase();
+            if output_extension != extension {
+                return Err(OfficeError::unsupported_option(format!(
+                    "`replace --output` must keep the source extension `.{extension}` so the owning document engine and export format stay unambiguous"
+                )));
+            }
+        }
+        let target = if options.write_authorized() { selected_target.clone() } else { None };
+        let overwrite = options.overwrite || (options.in_place && target.as_deref() == Some(path));
+        if let Some(destination) = &target
+            && destination.exists()
+            && !overwrite
+        {
+            return Err(OfficeError::target_exists(format!(
+                "{} already exists; pass --overwrite to replace it",
+                destination.display()
+            )));
+        }
         let (replaced, revision, saved) = match kind {
             Kind::Word => {
                 let opened = open_word_document::open(path).map_err(engine)?;
@@ -1039,18 +1132,25 @@ impl Office {
                 let outcome = open_word_document::replace(handle, &request).map_err(engine)?;
                 let replaced = outcome.get("replaced").and_then(Value::as_u64).unwrap_or_default();
                 let revision = outcome.get("revision").cloned().unwrap_or(Value::Null);
-                let saved = if replaced == 0 || options.dry_run {
-                    Value::Null
-                }
-                else {
-                    let (format, report) = if extension == "oword" {
-                        ("oword".to_owned(), open_word_document::save(handle, path, true).map_err(engine)?)
+                let saved = match target.as_ref().filter(|_| replaced > 0) {
+                    Some(destination) => {
+                        let mut staging = StagingWrite::new(destination, &extension)?;
+                        let (format, mut report) = if extension == "oword" {
+                            ("oword".to_owned(), open_word_document::save(handle, staging.path(), true).map_err(engine)?)
+                        }
+                        else {
+                            let format =
+                                word_persist_format(&extension).ok_or_else(|| unsupported_extension_route(&extension))?;
+                            (
+                                format.to_owned(),
+                                open_word_document::export(handle, format, staging.path(), true).map_err(engine)?,
+                            )
+                        };
+                        report = finalize_replace_report(report, destination);
+                        publish_staged_replace(&mut staging, destination, overwrite, options.accept_losses, &report)?;
+                        json!({ "format": format, "report": report, "target": destination.display().to_string() })
                     }
-                    else {
-                        let format = word_persist_format(&extension).ok_or_else(|| unsupported_extension_route(&extension))?;
-                        (format.to_owned(), open_word_document::export(handle, format, path, true).map_err(engine)?)
-                    };
-                    json!({ "format": format, "report": report })
+                    None => Value::Null,
                 };
                 (replaced, revision, saved)
             }
@@ -1081,23 +1181,28 @@ impl Office {
                     (0, revision, Value::Null)
                 }
                 else {
-                    let outcome =
-                        open_excel_workbook::edit(handle, &json!({ "operations": operations })).map_err(engine)?;
+                    let outcome = open_excel_workbook::edit(handle, &json!({ "operations": operations })).map_err(engine)?;
                     let replaced = outcome.get("replacements").and_then(Value::as_u64).unwrap_or_default();
                     let revision = outcome.get("revision").cloned().unwrap_or(revision);
-                    let saved = if replaced == 0 || options.dry_run {
-                        Value::Null
-                    }
-                    else {
-                        let (format, report) = if extension == "oexcel" {
-                            ("oexcel".to_owned(), open_excel_workbook::save(handle, path, true).map_err(engine)?)
+                    let saved = match target.as_ref().filter(|_| replaced > 0) {
+                        Some(destination) => {
+                            let mut staging = StagingWrite::new(destination, &extension)?;
+                            let (format, mut report) = if extension == "oexcel" {
+                                ("oexcel".to_owned(), open_excel_workbook::save(handle, staging.path(), true).map_err(engine)?)
+                            }
+                            else {
+                                let format =
+                                    excel_persist_format(&extension).ok_or_else(|| unsupported_extension_route(&extension))?;
+                                (
+                                    format.to_owned(),
+                                    open_excel_workbook::export(handle, format, staging.path(), true).map_err(engine)?,
+                                )
+                            };
+                            report = finalize_replace_report(report, destination);
+                            publish_staged_replace(&mut staging, destination, overwrite, options.accept_losses, &report)?;
+                            json!({ "format": format, "report": report, "target": destination.display().to_string() })
                         }
-                        else {
-                            let format =
-                                excel_persist_format(&extension).ok_or_else(|| unsupported_extension_route(&extension))?;
-                            (format.to_owned(), open_excel_workbook::export(handle, format, path, true).map_err(engine)?)
-                        };
-                        json!({ "format": format, "report": report })
+                        None => Value::Null,
                     };
                     (replaced, revision, saved)
                 };
@@ -1110,6 +1215,7 @@ impl Office {
                     ));
                 }
                 let mut loaded = load_deck(path)?;
+                let import_losses = json!(loaded.losses);
                 let outcome = open_ppt_deck::edit::edit(
                     &mut loaded.deck,
                     &json!({ "operations": [{
@@ -1127,22 +1233,33 @@ impl Office {
                     .and_then(|value| value.as_u64().or_else(|| value.as_str().and_then(|text| text.parse().ok())))
                     .unwrap_or_default();
                 let revision = outcome.get("revision").cloned().unwrap_or(Value::Null);
-                let saved = if replaced == 0 || options.dry_run {
-                    Value::Null
-                }
-                else if matches!(extension.as_str(), "project" | "oppt" | "opresent") {
-                    let bytes = open_ppt_deck::save(&loaded.deck, path, true).map_err(engine)?;
-                    json!({ "format": extension, "report": { "bytes": bytes } })
-                }
-                else {
-                    let format =
-                        presentation_persist_format(&extension).ok_or_else(|| unsupported_extension_route(&extension))?;
-                    let report = open_ppt_deck::export(
-                        &loaded.deck,
-                        &json!({ "format": format, "target": path.display().to_string(), "overwrite": true }),
-                    )
-                    .map_err(engine)?;
-                    json!({ "format": format, "report": report })
+                let saved = match target.as_ref().filter(|_| replaced > 0) {
+                    Some(destination) => {
+                        let mut staging = StagingWrite::new(destination, &extension)?;
+                        let (format, mut report) = if matches!(extension.as_str(), "project" | "oppt" | "opresent") {
+                            let bytes = open_ppt_deck::save(&loaded.deck, staging.path(), true).map_err(engine)?;
+                            (extension.clone(), json!({ "bytes": bytes }))
+                        }
+                        else {
+                            let format = presentation_persist_format(&extension)
+                                .ok_or_else(|| unsupported_extension_route(&extension))?;
+                            let report = open_ppt_deck::export(
+                                &loaded.deck,
+                                &json!({
+                                    "format": format,
+                                    "target": staging.path().display().to_string(),
+                                    "overwrite": true,
+                                }),
+                            )
+                            .map_err(engine)?;
+                            (format.to_owned(), report)
+                        };
+                        report = finalize_replace_report(report, destination);
+                        merge_report_losses(&mut report, &import_losses);
+                        publish_staged_replace(&mut staging, destination, overwrite, options.accept_losses, &report)?;
+                        json!({ "format": format, "report": report, "target": destination.display().to_string() })
+                    }
+                    None => Value::Null,
                 };
                 (replaced, revision, saved)
             }
@@ -1157,38 +1274,42 @@ impl Office {
                         "`--limit` applies to word documents and workbooks; the PDF engine rewrites every occurrence its fonts can address",
                     ));
                 }
-                // The engine cannot write over its own input, and publishing a
-                // rebuilt document must not leave a half-written file behind:
-                // rebuild beside the target, then rename over it in one step.
-                let staging = staging_path(path);
-                let report = match open_pdf_core::replace_text(path, find, with, None, &staging, true) {
-                    Ok(report) => report,
-                    Err(error) => {
-                        let _ = std::fs::remove_file(&staging);
-                        return Err(engine(error));
-                    }
-                };
+                // PDF replacement always assembles a rebuilt file. In preview
+                // mode that file is temporary and discarded after counting.
+                let staging_target = target.as_deref().unwrap_or(path);
+                let mut staging = StagingWrite::new(staging_target, "pdf")?;
+                let mut report =
+                    open_pdf_core::replace_text(path, find, with, None, staging.path(), true).map_err(pdf_engine)?;
                 let replaced = report.get("replaced").and_then(Value::as_u64).unwrap_or_default();
-                if replaced == 0 || options.dry_run {
-                    let _ = std::fs::remove_file(&staging);
-                    (replaced, Value::Null, Value::Null)
-                }
-                else {
-                    std::fs::rename(&staging, path).map_err(|error| {
-                        let _ = std::fs::remove_file(&staging);
-                        OfficeError::io_write(format!("could not publish the rebuilt PDF at {}: {error}", path.display()))
-                    })?;
-                    (replaced, Value::Null, json!({ "format": "pdf", "report": report }))
+                match target.as_ref().filter(|_| replaced > 0) {
+                    Some(destination) => {
+                        report = finalize_replace_report(report, destination);
+                        publish_staged_replace(&mut staging, destination, overwrite, options.accept_losses, &report)?;
+                        (
+                            replaced,
+                            Value::Null,
+                            json!({ "format": "pdf", "report": report, "target": destination.display().to_string() }),
+                        )
+                    }
+                    None => {
+                        staging.discard();
+                        (replaced, Value::Null, Value::Null)
+                    }
                 }
             }
         };
+        let dry_run = !options.write_authorized();
         Ok(json!({
             "kind": kind.label(),
             "path": path.display().to_string(),
             "find": find,
             "replace": with,
             "matchCase": match_case,
-            "dryRun": options.dry_run,
+            "dryRun": dry_run,
+            "inPlace": options.in_place,
+            "writeAuthorized": options.write_authorized(),
+            "output": selected_target,
+            "target": target,
             "replaced": replaced,
             "revision": revision,
             "saved": saved,
@@ -1199,9 +1320,9 @@ impl Office {
     ///
     /// A failing document does not stop the batch: each entry carries `ok` and
     /// either the family `kind` with its `replaced` count and `revision` or the
-    /// stable `code` and `error` message. Options apply to every document, and
-    /// each document is saved in place exactly as single-document
-    /// [`Office::replace`] does.
+    /// stable `code`, typed `params` and `error` message. Options apply to every
+    /// document. Batch `output_dir` keeps each source file name; `in_place` and
+    /// preview behavior match single-document [`Office::replace`].
     pub fn replace_many(
         &self,
         inputs: &[PathBuf],
@@ -1215,25 +1336,62 @@ impl Office {
         if find.is_empty() {
             return Err(OfficeError::invalid_query("`--find` needs a non-empty query"));
         }
+        options.validate(inputs)?;
+        if options.output.is_some() {
+            return Err(OfficeError::unsupported_option(
+                "`--output` belongs to the single-document replace API; batch calls use `output_dir`",
+            ));
+        }
+        if options.write_authorized() && options.output_dir.is_some() {
+            let mut distinct_targets = HashSet::new();
+            for input in inputs {
+                let target = options.target_for(input, true)?.unwrap_or_default();
+                if !distinct_targets.insert(target.clone()) {
+                    return Err(OfficeError::unsupported_option(format!(
+                        "batch `replace --out-dir` would write `{}` more than once; use distinct source file names or separate runs",
+                        target.display()
+                    )));
+                }
+            }
+        }
+        if options.write_authorized()
+            && let Some(dir) = &options.output_dir
+        {
+            fs::create_dir_all(dir).map_err(|error| {
+                WriteOperation::ReplaceDocument.failure(format!("cannot create {}: {error}", dir.display()))
+            })?;
+        }
         let mut updated = 0;
         let mut failed = 0;
         let mut results = Vec::with_capacity(inputs.len());
         for input in inputs {
-            match self.replace(input, find, with, options) {
+            let target = options.target_for(input, true).ok().flatten();
+            match self.replace_one(input, find, with, options, true) {
                 Ok(report) => {
                     updated += 1;
                     results.push(json!({
                         "source": input.display().to_string(),
+                        "target": if options.write_authorized() {
+                            report.get("target").cloned().unwrap_or(Value::Null)
+                        } else {
+                            Value::Null
+                        },
                         "ok": true,
                         "kind": report.get("kind").cloned().unwrap_or(Value::Null),
                         "replaced": report.get("replaced").cloned().unwrap_or(Value::Null),
                         "revision": report.get("revision").cloned().unwrap_or(Value::Null),
+                        "saved": report.get("saved").cloned().unwrap_or(Value::Null),
                     }));
                 }
                 Err(error) => {
                     failed += 1;
                     results.push(json!({
                         "source": input.display().to_string(),
+                        "target": if options.write_authorized() {
+                            target.as_ref().map(|path| json!(path.display().to_string())).unwrap_or(Value::Null)
+                        } else {
+                            Value::Null
+                        },
                         "ok": false,
                         "code": error.code(),
                         "params": error.params(),
@@ -1245,7 +1403,10 @@ impl Office {
         Ok(json!({
             "find": find,
             "replace": with,
-            "dryRun": options.dry_run,
+            "dryRun": !options.write_authorized(),
+            "inPlace": options.in_place,
+            "writeAuthorized": options.write_authorized(),
+            "outputDir": options.output_dir,
             "updated": updated,
             "failed": failed,
             "results": results,
@@ -1296,18 +1457,17 @@ impl Office {
                 let total = all.len();
                 let pages = match (&options.page, options.pages.as_deref()) {
                     (Some(number), _) => {
-                        let index = number.checked_sub(1).ok_or_else(|| {
-                            OfficeError::page_out_of_range("`--page` starts at 1")
-                        })? as usize;
+                        let index =
+                            number.checked_sub(1).ok_or_else(|| OfficeError::page_out_of_range("`--page` starts at 1"))?
+                                as usize;
                         let page = all.get(index).cloned().ok_or_else(|| {
                             OfficeError::page_out_of_range(format!("page {number} is outside this {total}-page presentation"))
                         })?;
                         vec![page]
                     }
-                    (None, Some(ranges)) => parse_page_ranges(ranges, total)?
-                        .into_iter()
-                        .map(|page| all[page - 1].clone())
-                        .collect(),
+                    (None, Some(ranges)) => {
+                        parse_page_ranges(ranges, total)?.into_iter().map(|page| all[page - 1].clone()).collect()
+                    }
                     (None, None) => all,
                 };
                 let losses = report.get("losses").cloned().unwrap_or_else(|| json!([]));
@@ -1334,9 +1494,8 @@ impl Office {
             written.push(out.display().to_string());
         }
         if let Some(dir) = &options.out_dir {
-            fs::create_dir_all(dir).map_err(|error| {
-                OfficeError::unwritable(format!("cannot create {}: {error}", dir.display()))
-            })?;
+            fs::create_dir_all(dir)
+                .map_err(|error| OfficeError::unwritable(format!("cannot create {}: {error}", dir.display())))?;
             for (offset, page) in pages.iter().enumerate() {
                 let number = page.get("index").and_then(Value::as_u64).unwrap_or(offset as u64) + 1;
                 let out = dir.join(format!("page-{number}.svg"));
@@ -1377,9 +1536,8 @@ impl Office {
             .out_dir
             .as_ref()
             .ok_or_else(|| OfficeError::usage("`--out-dir <dir>` is required for several documents"))?;
-        fs::create_dir_all(out_dir).map_err(|error| {
-            OfficeError::unwritable(format!("cannot create {}: {error}", out_dir.display()))
-        })?;
+        fs::create_dir_all(out_dir)
+            .map_err(|error| OfficeError::unwritable(format!("cannot create {}: {error}", out_dir.display())))?;
 
         let mut rendered = 0;
         let mut failed = 0;
@@ -1437,9 +1595,7 @@ impl Office {
         verify_container(path, kind)?;
         let selected = checks.filter(|names| !names.is_empty());
         if selected.is_some() && kind == Kind::Pdf {
-            return Err(OfficeError::unsupported_option(
-                "PDF files have no inspection rule checks; omit `--checks`",
-            ));
+            return Err(OfficeError::unsupported_option("PDF files have no inspection rule checks; omit `--checks`"));
         }
         match kind {
             Kind::Word => {
@@ -1601,9 +1757,7 @@ impl Office {
             return Err(OfficeError::usage("`--out-dir <dir>` is required"));
         }
         fs::create_dir_all(out_dir)
-            .map_err(|error| {
-                OfficeError::output_unwritable(format!("cannot create {}: {error}", out_dir.display()))
-            })?;
+            .map_err(|error| OfficeError::output_unwritable(format!("cannot create {}: {error}", out_dir.display())))?;
 
         let mut converted = 0;
         let mut failed = 0;
@@ -1919,12 +2073,12 @@ impl Office {
             Kind::Presentation => {
                 let loaded = load_deck(path)?;
                 let text = deck_text(&loaded.deck)?;
-                publish_output(out, text.as_bytes(), overwrite, WriteFailureCode::OutputUnwritable)?;
+                publish_output(out, text.as_bytes(), overwrite, WriteOperation::ExtractText)?;
                 ("text", json!(loaded.losses))
             }
             Kind::Pdf => {
                 let report = open_pdf_core::extract_text(path).map_err(pdf_engine)?;
-                publish_output(out, report.markdown.as_bytes(), overwrite, WriteFailureCode::OutputUnwritable)?;
+                publish_output(out, report.markdown.as_bytes(), overwrite, WriteOperation::ExtractText)?;
                 ("markdown", json!(report.losses))
             }
         };
@@ -1956,9 +2110,7 @@ impl Office {
             return Err(OfficeError::usage("`--out-dir <dir>` is required"));
         }
         fs::create_dir_all(out_dir)
-            .map_err(|error| {
-                OfficeError::output_unwritable(format!("cannot create {}: {error}", out_dir.display()))
-            })?;
+            .map_err(|error| OfficeError::output_unwritable(format!("cannot create {}: {error}", out_dir.display())))?;
         let mut extracted = 0;
         let mut failed = 0;
         let mut results = Vec::with_capacity(inputs.len());
@@ -2040,8 +2192,7 @@ pub fn verify_container(path: &Path, kind: Kind) -> Result<(), OfficeError> {
     if !path.exists() {
         return Err(OfficeError::not_found(format!("{} does not exist", path.display())));
     }
-    let bytes = fs::read(path)
-        .map_err(|error| OfficeError::unreadable(format!("cannot read {}: {error}", path.display())))?;
+    let bytes = fs::read(path).map_err(|error| OfficeError::unreadable(format!("cannot read {}: {error}", path.display())))?;
     let extension = path.extension().and_then(|value| value.to_str()).unwrap_or_default();
     let detection = detect_bytes(&bytes, Some(extension));
     let mismatch = match (kind, detection.container) {
@@ -2266,18 +2417,13 @@ fn load_deck(path: &Path) -> Result<LoadedDeck, OfficeError> {
 /// slide is serialized and walked generically, exactly like presentation
 /// search does.
 fn deck_text(deck: &open_ppt_deck::EditableDeck) -> Result<String, OfficeError> {
-    let document = serde_json::to_value(deck.document())
-        .map_err(|error| OfficeError::runtime(error.to_string()))?;
+    let document = serde_json::to_value(deck.document()).map_err(|error| OfficeError::runtime(error.to_string()))?;
     let slides = document.get("slides").and_then(Value::as_array).cloned().unwrap_or_default();
     let mut blocks = Vec::with_capacity(slides.len());
     for (index, slide) in slides.iter().enumerate() {
         let title = deck.slides().get(index).map(|slide| slide.title()).unwrap_or_default();
-        let heading = if title.is_empty() {
-            format!("## Slide {}", index + 1)
-        }
-        else {
-            format!("## Slide {}: {title}", index + 1)
-        };
+        let heading =
+            if title.is_empty() { format!("## Slide {}", index + 1) } else { format!("## Slide {}: {title}", index + 1) };
         let mut lines = vec![heading];
         collect_json_text(slide.get("elements"), &mut lines);
         if let Some(notes) = slide.get("notes").and_then(Value::as_str).map(str::trim).filter(|notes| !notes.is_empty()) {
@@ -2297,7 +2443,7 @@ fn extract_pdf_text(input: &Path, out: &Path, pages: Option<&str>, overwrite: bo
         }
         None => (open_pdf_core::extract_text(input).map_err(pdf_engine)?, None),
     };
-    publish_output(out, report.markdown.as_bytes(), overwrite, WriteFailureCode::OutputUnwritable)?;
+    publish_output(out, report.markdown.as_bytes(), overwrite, WriteOperation::ConvertDocument)?;
     let mut summary = json!({
         "bytes": report.markdown.len(),
         "losses": report.losses,
@@ -2376,6 +2522,122 @@ fn invalid_pages(message: impl Into<String>) -> OfficeError {
     OfficeError::invalid_pages(message)
 }
 
+/// A same-directory staging path that keeps the source extension.
+///
+/// The path is created empty up front so engines that refuse to overwrite a
+/// fresh path still receive their own unique file. The guard removes it on
+/// every failure path; successful publication consumes it.
+struct StagingWrite {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl StagingWrite {
+    fn new(target: &Path, extension: &str) -> Result<Self, OfficeError> {
+        let parent = target.parent().filter(|path| !path.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+        if !parent.is_dir() {
+            return Err(OfficeError::output_unwritable(format!(
+                "cannot stage {}: output directory {} does not exist",
+                target.display(),
+                parent.display()
+            )));
+        }
+        static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+        let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|elapsed| elapsed.as_nanos()).unwrap_or_default();
+        let file_name = target.file_name().and_then(|name| name.to_str()).unwrap_or("document");
+        let extension = if extension.is_empty() { String::new() } else { format!(".{extension}") };
+        let path = parent.join(format!(".{file_name}.replace-{}-{sequence}-{nanos}{extension}", std::process::id()));
+        fs::OpenOptions::new().write(true).create_new(true).open(&path).map_err(|error| {
+            WriteOperation::ReplaceDocument.failure(format!("cannot create staging file {}: {error}", path.display()))
+        })?;
+        Ok(Self { path, armed: true })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn discard(&mut self) {
+        if self.armed && fs::remove_file(&self.path).is_ok() {
+            self.armed = false;
+        }
+    }
+
+    fn publish(&mut self, target: &Path, overwrite: bool) -> Result<(), OfficeError> {
+        let bytes = fs::read(&self.path).map_err(|error| {
+            WriteOperation::ReplaceDocument.failure(format!("cannot read staged output {}: {error}", self.path.display()))
+        })?;
+        publish_output(target, &bytes, overwrite, WriteOperation::ReplaceDocument)?;
+        self.discard();
+        Ok(())
+    }
+}
+
+impl Drop for StagingWrite {
+    fn drop(&mut self) {
+        self.discard();
+    }
+}
+
+/// Adds suite-level target and loss details without discarding engine reports.
+fn finalize_replace_report(mut report: Value, target: &Path) -> Value {
+    if !report.is_object() {
+        report = json!({ "engine": report });
+    }
+    if let Some(object) = report.as_object_mut() {
+        object.insert("target".to_owned(), json!(target.display().to_string()));
+    }
+    report
+}
+
+/// Appends import losses that the deck engine keeps separately from export losses.
+fn merge_report_losses(report: &mut Value, imported: &Value) {
+    let Some(object) = report.as_object_mut()
+    else {
+        return;
+    };
+    let mut losses = object.get("losses").cloned().unwrap_or_else(|| json!([]));
+    if let Some(entries) = losses.as_array_mut()
+        && let Some(imported) = imported.as_array()
+    {
+        entries.extend(imported.iter().cloned());
+    }
+    object.insert("losses".to_owned(), losses);
+}
+
+fn replacement_losses(report: &Value) -> (Value, Value) {
+    let mut losses = Vec::new();
+    let mut fidelity = Vec::new();
+    append_loss_array(&mut losses, report.get("losses"));
+    append_loss_array(&mut fidelity, report.get("fidelity"));
+    append_loss_array(&mut losses, report.pointer("/report/losses"));
+    append_loss_array(&mut fidelity, report.pointer("/report/fidelity"));
+    (json!(losses), json!(fidelity))
+}
+
+fn append_loss_array(destination: &mut Vec<Value>, value: Option<&Value>) {
+    if let Some(entries) = value.and_then(Value::as_array) {
+        destination.extend(entries.iter().cloned());
+    }
+}
+
+/// Refuses known loss before publishing, then atomically publishes staging bytes.
+fn publish_staged_replace(
+    staging: &mut StagingWrite,
+    target: &Path,
+    overwrite: bool,
+    accept_losses: bool,
+    report: &Value,
+) -> Result<(), OfficeError> {
+    let (losses, fidelity) = replacement_losses(report);
+    if (!losses.as_array().is_some_and(Vec::is_empty) || !fidelity.as_array().is_some_and(Vec::is_empty)) && !accept_losses {
+        staging.discard();
+        return Err(OfficeError::losses_not_accepted(target, losses, fidelity));
+    }
+    staging.publish(target, overwrite)
+}
+
 /// A word-document handle that closes itself when the replace path leaves scope.
 struct WordSession(u64);
 
@@ -2410,23 +2672,27 @@ fn write_svg(path: &Path, page: &Value, overwrite: bool) -> Result<(), OfficeErr
         .get("svg")
         .and_then(Value::as_str)
         .ok_or_else(|| OfficeError::runtime("the engine returned no SVG for this page"))?;
-    publish_output(path, svg.as_bytes(), overwrite, WriteFailureCode::Unwritable)
+    publish_output(path, svg.as_bytes(), overwrite, WriteOperation::RenderSvg)
 }
 
-/// Which suite-level code a publish failure reports.
+/// The operation publishing bytes, which determines its stable write code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WriteFailureCode {
-    /// A render target could not be written.
-    Unwritable,
-    /// A converted document could not be written.
-    OutputUnwritable,
+pub enum WriteOperation {
+    /// Rendering one SVG page.
+    RenderSvg,
+    /// Extracting text from a document.
+    ExtractText,
+    /// Converting a document to another format.
+    ConvertDocument,
+    /// Replacing text and publishing the rebuilt document.
+    ReplaceDocument,
 }
 
-impl WriteFailureCode {
+impl WriteOperation {
     fn failure(self, message: String) -> OfficeError {
         match self {
-            Self::Unwritable => OfficeError::unwritable(message),
-            Self::OutputUnwritable => OfficeError::output_unwritable(message),
+            Self::RenderSvg => OfficeError::unwritable(message),
+            Self::ExtractText | Self::ConvertDocument | Self::ReplaceDocument => OfficeError::output_unwritable(message),
         }
     }
 }
@@ -2438,16 +2704,21 @@ impl WriteFailureCode {
 /// existing target is refused even if it appeared after the caller's own existence check; a failure
 /// before the destination is published removes the staging file.
 #[doc(hidden)]
-pub fn publish_output(path: &Path, bytes: &[u8], overwrite: bool, code: WriteFailureCode) -> Result<(), OfficeError> {
+pub fn publish_output(path: &Path, bytes: &[u8], overwrite: bool, operation: WriteOperation) -> Result<(), OfficeError> {
     let options = boost_fs::PublishOptions {
         overwrite: if overwrite { boost_fs::OverwritePolicy::Replace } else { boost_fs::OverwritePolicy::RefuseExisting },
         ..Default::default()
     };
-    boost_fs::publish_bytes_with_options(path, bytes, options).map_err(|error| {
+    let publish_path = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => path.to_path_buf(),
+        _ => PathBuf::from(".").join(path),
+    };
+    boost_fs::publish_bytes_with_options(publish_path, bytes, options).map_err(|error| {
         if error.kind() == std::io::ErrorKind::AlreadyExists {
             OfficeError::target_exists(format!("{} already exists; pass --overwrite to replace it", path.display()))
-        } else {
-            code.failure(format!("cannot write {}: {error}", path.display()))
+        }
+        else {
+            operation.failure(format!("cannot write {}: {error}", path.display()))
         }
     })
 }
@@ -2481,13 +2752,6 @@ fn engine(error: impl EngineFailure) -> OfficeError {
 /// suite through the same bridge.
 fn pdf_engine(error: impl Into<open_pdf_core::ServiceError>) -> OfficeError {
     engine(error.into())
-}
-
-/// The side-by-side path a rebuilt PDF is assembled at before it replaces the
-/// original, so a failed or empty rewrite never leaves a half-written file.
-fn staging_path(path: &Path) -> PathBuf {
-    let name = path.file_name().map(|value| value.to_string_lossy().into_owned()).unwrap_or_else(|| "document.pdf".to_owned());
-    path.with_file_name(format!(".{name}.replace-{}", std::process::id()))
 }
 
 /// The export route that writes a word document back under its own extension.
@@ -2537,12 +2801,17 @@ fn number_of(stats: &Value, key: &str) -> u64 {
 
 /// Sums the per-level heading counts a word document reports.
 fn headings_total(stats: &Value) -> u64 {
-    stats.get("headings").and_then(Value::as_object).map(|levels| levels.values().filter_map(Value::as_u64).sum()).unwrap_or_default()
+    stats
+        .get("headings")
+        .and_then(Value::as_object)
+        .map(|levels| levels.values().filter_map(Value::as_u64).sum())
+        .unwrap_or_default()
 }
 
 /// Adds one document's family totals into the aggregate and counts the document.
 fn accumulate_totals(family: &mut Value, totals: &Value) {
-    let (Some(target), Some(source)) = (family.as_object_mut(), totals.as_object()) else {
+    let (Some(target), Some(source)) = (family.as_object_mut(), totals.as_object())
+    else {
         return;
     };
     for (key, value) in source {
@@ -2588,30 +2857,17 @@ fn collect_titles(value: &Value, titles: &mut Vec<String>) {
 /// being counted as an add and a remove. Inside each remaining change block the
 /// removed titles are paired positionally with the added titles and reported as
 /// renames; unpaired entries stay in the `added` and `removed` lists.
-fn diff_sections(
-    left: &[String],
-    right: &[String],
-    ignore_case: bool,
-) -> (Vec<String>, Vec<String>, Vec<Value>, Vec<Value>) {
+fn diff_sections(left: &[String], right: &[String], ignore_case: bool) -> (Vec<String>, Vec<String>, Vec<Value>, Vec<Value>) {
     let same = |left: &str, right: &str| {
-        if ignore_case {
-            left.to_lowercase() == right.to_lowercase()
-        }
-        else {
-            left == right
-        }
+        if ignore_case { left.to_lowercase() == right.to_lowercase() } else { left == right }
     };
     let key = |value: &str| if ignore_case { value.to_lowercase() } else { value.to_owned() };
     let (n, m) = (left.len(), right.len());
     let mut table = vec![vec![0u32; m + 1]; n + 1];
     for i in (0..n).rev() {
         for j in (0..m).rev() {
-            table[i][j] = if same(&left[i], &right[j]) {
-                table[i + 1][j + 1] + 1
-            }
-            else {
-                table[i + 1][j].max(table[i][j + 1])
-            };
+            table[i][j] =
+                if same(&left[i], &right[j]) { table[i + 1][j + 1] + 1 } else { table[i + 1][j].max(table[i][j + 1]) };
         }
     }
     let mut script = Vec::with_capacity(n + m);
@@ -2707,3 +2963,46 @@ enum Edit {
     Added(usize),
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replacement_losses_detect_top_level_and_nested_arrays() {
+        let empty = json!({ "losses": [], "fidelity": [], "report": { "losses": [], "fidelity": [] } });
+        assert_eq!(replacement_losses(&empty), (json!([]), json!([])));
+
+        let loss = json!({ "code": "run-skipped" });
+        let fidelity = json!({ "code": "outlines-dropped" });
+        let report = json!({ "losses": [loss.clone()], "report": { "fidelity": [fidelity.clone()] } });
+        assert_eq!(replacement_losses(&report), (json!([loss]), json!([fidelity])));
+
+        let nested = json!({ "report": { "losses": [{ "code": "nested" }], "fidelity": [{ "code": "pdf" }] } });
+        let (losses, fidelity) = replacement_losses(&nested);
+        assert_eq!(losses[0]["code"], json!("nested"));
+        assert_eq!(fidelity[0]["code"], json!("pdf"));
+    }
+
+    #[test]
+    fn replace_authorization_rejects_ambiguous_output_modes() {
+        let source = PathBuf::from("notes.md");
+        let single = std::slice::from_ref(&source);
+        let many = vec![source.clone(), PathBuf::from("other.md")];
+        let conflict = ReplaceOptions { in_place: true, output: Some(PathBuf::from("out.md")), ..Default::default() };
+        assert_eq!(conflict.validate(single).expect_err("conflict").code(), "unsupported-option");
+        assert_eq!(
+            ReplaceOptions { output: Some(PathBuf::from("out.md")), ..Default::default() }
+                .validate(&many)
+                .expect_err("single output")
+                .code(),
+            "unsupported-option"
+        );
+        assert_eq!(
+            ReplaceOptions { output_dir: Some(PathBuf::from("out")), ..Default::default() }
+                .validate(single)
+                .expect_err("batch dir")
+                .code(),
+            "unsupported-option"
+        );
+    }
+}

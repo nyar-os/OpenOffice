@@ -190,12 +190,8 @@ fn inspect(office: &Office, arguments: &[String]) -> Result<(), OfficeError> {
                 let value = arguments
                     .get(index + 1)
                     .ok_or_else(|| OfficeError::usage("`--checks` needs a comma-separated list of check names"))?;
-                let names = value
-                    .split(',')
-                    .map(str::trim)
-                    .filter(|name| !name.is_empty())
-                    .map(str::to_owned)
-                    .collect::<Vec<_>>();
+                let names =
+                    value.split(',').map(str::trim).filter(|name| !name.is_empty()).map(str::to_owned).collect::<Vec<_>>();
                 if names.is_empty() {
                     return Err(OfficeError::usage("`--checks` needs at least one check name"));
                 }
@@ -301,11 +297,7 @@ fn compare(office: &Office, arguments: &[String]) -> Result<(), OfficeError> {
             "--ignore-case" | "-i" => ignore_case = true,
             "--depth" => {
                 let value = value_of(arguments, &mut index, "--depth")?;
-                depth = Some(
-                    value
-                        .parse::<u8>()
-                        .map_err(|_| OfficeError::usage("`--depth` needs a positive integer"))?,
-                );
+                depth = Some(value.parse::<u8>().map_err(|_| OfficeError::usage("`--depth` needs a positive integer"))?);
             }
             "--points" => points = true,
             "--notes" => notes = true,
@@ -366,14 +358,19 @@ fn search(office: &Office, arguments: &[String]) -> Result<(), OfficeError> {
 /// Parses `replace` paths and options, reporting one document or a batch.
 ///
 /// One path keeps the single-document envelope; more than one path returns a
-/// per-input batch report and exits non-zero when any input failed. Every
-/// document that changes is saved in place in its own format.
+/// per-input batch report and exits non-zero when any input failed. The default
+/// is a preview; `--in-place`, `--output` or `--out-dir` authorizes publication.
 fn replace(office: &Office, arguments: &[String]) -> Result<(), OfficeError> {
     let mut paths = Vec::new();
     let mut find = None;
     let mut with = None;
     let mut ignore_case = false;
     let mut dry_run = false;
+    let mut in_place = false;
+    let mut output = None;
+    let mut output_dir = None;
+    let mut overwrite = false;
+    let mut accept_losses = false;
     let mut limit = None;
     let mut index = 0;
     while index < arguments.len() {
@@ -386,6 +383,11 @@ fn replace(office: &Office, arguments: &[String]) -> Result<(), OfficeError> {
             }
             "--ignore-case" | "-i" => ignore_case = true,
             "--dry-run" => dry_run = true,
+            "--in-place" => in_place = true,
+            "--output" | "-o" => output = Some(PathBuf::from(value_of(arguments, &mut index, "--output")?)),
+            "--out-dir" => output_dir = Some(PathBuf::from(value_of(arguments, &mut index, "--out-dir")?)),
+            "--overwrite" => overwrite = true,
+            "--accept-losses" => accept_losses = true,
             "--limit" => {
                 let value = value_of(arguments, &mut index, "--limit")?;
                 limit = Some(
@@ -408,7 +410,7 @@ fn replace(office: &Office, arguments: &[String]) -> Result<(), OfficeError> {
     }
     let find = find.ok_or_else(|| OfficeError::usage("`--find <query>` is required"))?;
     let with = with.ok_or_else(|| OfficeError::usage("`--with <replacement>` is required"))?;
-    let options = ReplaceOptions { ignore_case, limit, dry_run };
+    let options = ReplaceOptions { ignore_case, limit, dry_run, in_place, output, output_dir, overwrite, accept_losses };
     if paths.len() == 1 {
         return print_json(&office.replace(&paths[0], &find, &with, &options)?);
     }
@@ -524,9 +526,7 @@ fn convert(office: &Office, arguments: &[String]) -> Result<(), OfficeError> {
     let format = format.ok_or_else(|| OfficeError::usage("`--format <format>` is required"))?;
     if inputs.len() == 1 {
         if out_dir.is_some() {
-            return Err(OfficeError::usage(
-                "`--out-dir` needs more than one input; use `--out <file>` for a single file",
-            ));
+            return Err(OfficeError::usage("`--out-dir` needs more than one input; use `--out <file>` for a single file"));
         }
         let out = out.ok_or_else(|| OfficeError::usage("`--out <file>` is required"))?;
         let options = ConvertOptions { pages };
@@ -538,9 +538,8 @@ fn convert(office: &Office, arguments: &[String]) -> Result<(), OfficeError> {
     if out.is_some() {
         return Err(OfficeError::usage("`--out` cannot be used with multiple inputs; pass `--out-dir <dir>`"));
     }
-    let out_dir = out_dir.ok_or_else(|| {
-        OfficeError::usage("`--out-dir <dir>` is required when converting more than one input")
-    })?;
+    let out_dir =
+        out_dir.ok_or_else(|| OfficeError::usage("`--out-dir <dir>` is required when converting more than one input"))?;
     let paths = inputs.into_iter().map(PathBuf::from).collect::<Vec<_>>();
     let report = office.convert_many(&paths, &format, Path::new(&out_dir), overwrite)?;
     let failed = report.get("failed").and_then(Value::as_u64).unwrap_or_default();
@@ -591,7 +590,10 @@ fn usage() {
          \x20 open-office outline <file>... [--points] [--depth <n>]\n\
          \x20 open-office compare <left> <right> [--ignore-case] [--depth <n>] [--points | --notes]\n\
          \x20 open-office search <file>... --text <query> [--limit <n>]\n\
+         \x20 open-office replace <file> --find <query> --with <replacement> [--ignore-case] [--limit <n>] [--dry-run]\n\
+         \x20                            [--in-place | --output <file>] [--overwrite] [--accept-losses]\n\
          \x20 open-office replace <file>... --find <query> --with <replacement> [--ignore-case] [--limit <n>] [--dry-run]\n\
+         \x20                            [--in-place | --out-dir <dir>] [--overwrite] [--accept-losses]\n\
          \x20 open-office render <file> [--sheet <name>] [--page <n> | --pages <list>] [--out <file> | --out-dir <dir>] [--overwrite]\n\
          \x20 open-office render <file>... --out-dir <dir> [--sheet <name> | --page <n> | --pages <list>] [--overwrite]\n\
          \x20 open-office formats\n\
@@ -624,8 +626,10 @@ fn usage() {
          \x20 open-office search report.docx --text invoice\n\
          \x20 open-office search a.docx b.pdf c.pptx --text total --limit 10\n\
          \x20 open-office replace notes.md --find Acme --with Globex\n\
-         \x20 open-office replace a.docx b.xlsx --find invoice --with statement --ignore-case\n\
-         \x20 open-office replace paper.pdf --find Draft --with Final\n\
+         \x20 open-office replace notes.md --find Acme --with Globex --in-place\n\
+         \x20 open-office replace notes.md --find Acme --with Globex --output revised.md\n\
+         \x20 open-office replace a.docx b.xlsx --find invoice --with statement --out-dir revised --ignore-case\n\
+         \x20 open-office replace paper.pdf --find Draft --with Final --in-place --accept-losses\n\
          \x20 open-office render budget.xlsx --out sheet.svg\n\
          \x20 open-office render deck.pptx --page 2 --out slide-2.svg\n\
          \x20 open-office render deck.pptx --pages 1,3-5 --out-dir preview/\n\

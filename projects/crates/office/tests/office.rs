@@ -8,6 +8,60 @@ use std::{
 use open_office::*;
 use serde_json::{Value, json};
 
+/// Minimal SHA-256 fixture helper; the crate intentionally adds no dependency.
+fn sha256_hex(bytes: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01,
+        0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc,
+        0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147,
+        0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116, 0x1e376c08,
+        0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208,
+        0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+    let mut state = [0x6a09e667u32, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
+    let bit_len = (bytes.len() as u64).wrapping_mul(8);
+    let mut padded = bytes.to_vec();
+    padded.push(0x80);
+    while padded.len() % 64 != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+    for chunk in padded.chunks(64) {
+        let mut words = [0u32; 64];
+        for (index, word) in words.iter_mut().take(16).enumerate() {
+            let start = index * 4;
+            *word = u32::from_be_bytes(chunk[start..start + 4].try_into().expect("four bytes"));
+        }
+        for index in 16..64 {
+            let s0 = words[index - 15].rotate_right(7) ^ words[index - 15].rotate_right(18) ^ (words[index - 15] >> 3);
+            let s1 = words[index - 2].rotate_right(17) ^ words[index - 2].rotate_right(19) ^ (words[index - 2] >> 10);
+            words[index] = words[index - 16].wrapping_add(s0).wrapping_add(words[index - 7]).wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = state;
+        for index in 0..64 {
+            let sum1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let choose = (e & f) ^ ((!e) & g);
+            let temp1 = h.wrapping_add(sum1).wrapping_add(choose).wrapping_add(K[index]).wrapping_add(words[index]);
+            let sum0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let majority = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = sum0.wrapping_add(majority);
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        for (index, value) in [a, b, c, d, e, f, g, h].into_iter().enumerate() {
+            state[index] = state[index].wrapping_add(value);
+        }
+    }
+    state.iter().map(|word| format!("{word:08x}")).collect()
+}
+
 #[test]
 fn convert_many_requires_inputs_format_and_out_dir() {
     let office = Office::new();
@@ -928,7 +982,9 @@ fn replace_saves_a_word_document_in_place() {
     let source = dir.join("notes.md");
     fs::write(&source, b"# Title\n\nAcme corp. and Acme Ltd.\n").expect("write markdown");
 
-    let report = office.replace(&source, "Acme", "Globex", &ReplaceOptions::default()).expect("replace");
+    let report = office
+        .replace(&source, "Acme", "Globex", &ReplaceOptions { in_place: true, ..ReplaceOptions::default() })
+        .expect("replace");
     assert_eq!(report["kind"], json!("word"));
     assert_eq!(report["replaced"], json!(2));
     assert_eq!(report["matchCase"], json!(true));
@@ -937,20 +993,28 @@ fn replace_saves_a_word_document_in_place() {
     assert!(text.contains("Globex corp. and Globex Ltd."), "unexpected markdown: {text}");
     assert!(!text.contains("Acme"));
 
-    let untouched = office.replace(&source, "globex", "x", &ReplaceOptions::default()).expect("case-sensitive miss");
+    let untouched = office
+        .replace(&source, "globex", "x", &ReplaceOptions { in_place: true, ..ReplaceOptions::default() })
+        .expect("case-sensitive miss");
     assert_eq!(untouched["replaced"], json!(0));
     assert_eq!(untouched["saved"], Value::Null);
     assert!(fs::read_to_string(&source).expect("still there").contains("Globex corp. and Globex Ltd."));
 
-    let loosened =
-        office
-            .replace(&source, "globex", "G", &ReplaceOptions { ignore_case: true, limit: Some(1), dry_run: false })
-            .expect("limited replace");
+    let loosened = office
+        .replace(
+            &source,
+            "globex",
+            "G",
+            &ReplaceOptions { ignore_case: true, limit: Some(1), dry_run: false, in_place: true, ..Default::default() },
+        )
+        .expect("limited replace");
     assert_eq!(loosened["replaced"], json!(1));
     let text = fs::read_to_string(&source).expect("read back");
     assert!(text.contains("G corp") ^ text.contains("G Ltd"), "exactly one match was replaced: {text}");
 
-    let error = office.replace(&source, "", "x", &ReplaceOptions::default()).expect_err("empty find");
+    let error = office
+        .replace(&source, "", "x", &ReplaceOptions { in_place: true, ..ReplaceOptions::default() })
+        .expect_err("empty find");
     assert_eq!(error.code(), "invalid-query");
     assert!(error.is_usage());
     let _ = fs::remove_dir_all(&dir);
@@ -975,7 +1039,9 @@ fn replace_saves_a_workbook_in_place() {
     open_excel_workbook::save(handle, &path, true).expect("save");
     let _ = open_excel_workbook::close(handle);
 
-    let report = office.replace(&path, "Widget", "Gadget", &ReplaceOptions::default()).expect("replace sheet");
+    let report = office
+        .replace(&path, "Widget", "Gadget", &ReplaceOptions { in_place: true, ..ReplaceOptions::default() })
+        .expect("replace sheet");
     assert_eq!(report["kind"], json!("excel"));
     assert_eq!(report["replaced"], json!(2));
     assert_eq!(report["saved"]["format"], json!("oexcel"));
@@ -990,7 +1056,9 @@ fn replace_saves_a_workbook_in_place() {
     let handle = handle_of(&created).expect("handle");
     open_excel_workbook::save(handle, &empty, true).expect("save empty");
     let _ = open_excel_workbook::close(handle);
-    let report = office.replace(&empty, "Widget", "Gadget", &ReplaceOptions::default()).expect("empty sheet batch");
+    let report = office
+        .replace(&empty, "Widget", "Gadget", &ReplaceOptions { in_place: true, ..ReplaceOptions::default() })
+        .expect("empty sheet batch");
     assert_eq!(report["replaced"], json!(0));
     assert_eq!(report["saved"], Value::Null);
     let _ = fs::remove_dir_all(&dir);
@@ -1011,7 +1079,9 @@ fn replace_rewrites_presentation_text_in_place() {
     let project = dir.join("deck.project");
     open_ppt_deck::save(&deck, &project, true).expect("save project");
 
-    let report = office.replace(&project, "Roadmap", "Plan", &ReplaceOptions::default()).expect("replace project");
+    let report = office
+        .replace(&project, "Roadmap", "Plan", &ReplaceOptions { in_place: true, ..ReplaceOptions::default() })
+        .expect("replace project");
     assert_eq!(report["kind"], json!("presentation"));
     assert_eq!(report["replaced"], json!(2));
     assert_eq!(report["saved"]["format"], json!("project"));
@@ -1022,7 +1092,9 @@ fn replace_rewrites_presentation_text_in_place() {
 
     let pptx = dir.join("deck.pptx");
     office.convert(&project, "pptx", &pptx, false).expect("convert to pptx");
-    let report = office.replace(&pptx, "Plan", "Route", &ReplaceOptions::default()).expect("replace pptx");
+    let report = office
+        .replace(&pptx, "Plan", "Route", &ReplaceOptions { in_place: true, accept_losses: true, ..ReplaceOptions::default() })
+        .expect("replace pptx");
     assert_eq!(report["kind"], json!("presentation"));
     assert_eq!(report["replaced"], json!(2));
     assert_eq!(report["saved"]["format"], json!("pptx"));
@@ -1047,7 +1119,7 @@ fn replace_refuses_a_limit_for_presentations() {
     open_ppt_deck::save(&deck, &project, true).expect("save project");
 
     let error = office
-        .replace(&project, "Roadmap", "Plan", &ReplaceOptions { limit: Some(1), ..Default::default() })
+        .replace(&project, "Roadmap", "Plan", &ReplaceOptions { limit: Some(1), in_place: true, ..Default::default() })
         .expect_err("a limited deck request is refused");
     assert!(error.is_usage());
     assert_eq!(error.code(), "unsupported-option");
@@ -1076,7 +1148,9 @@ fn replace_many_reports_each_input_in_order() {
     open_ppt_deck::save(&deck, &slides, true).expect("save deck");
 
     let inputs = vec![first.clone(), second.clone(), slides.clone(), PathBuf::from("missing-replace.docx")];
-    let report = office.replace_many(&inputs, "Alpha", "Omega", &ReplaceOptions::default()).expect("replace batch");
+    let report = office
+        .replace_many(&inputs, "Alpha", "Omega", &ReplaceOptions { in_place: true, ..ReplaceOptions::default() })
+        .expect("replace batch");
     assert_eq!(report["find"], json!("Alpha"));
     assert_eq!(report["replace"], json!("Omega"));
     assert_eq!(report["updated"], json!(3));
@@ -1094,8 +1168,18 @@ fn replace_many_reports_each_input_in_order() {
     assert!(fs::read_to_string(&first).expect("read first").contains("Omega"));
     assert!(fs::read_to_string(&second).expect("read second").contains("Omega"));
 
-    assert!(office.replace_many(&[], "a", "b", &ReplaceOptions::default()).expect_err("empty inputs").is_usage());
-    assert!(office.replace_many(&inputs, "", "b", &ReplaceOptions::default()).expect_err("empty find").is_usage());
+    assert!(
+        office
+            .replace_many(&[], "a", "b", &ReplaceOptions { in_place: true, ..ReplaceOptions::default() })
+            .expect_err("empty inputs")
+            .is_usage()
+    );
+    assert!(
+        office
+            .replace_many(&inputs, "", "b", &ReplaceOptions { in_place: true, ..ReplaceOptions::default() })
+            .expect_err("empty find")
+            .is_usage()
+    );
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -1111,7 +1195,9 @@ fn replace_many_survives_a_mid_batch_failure_without_leaked_artifacts() {
     fs::write(&third, b"Alpha again.\n").expect("write third");
 
     let inputs = vec![first.clone(), dir.join("missing.md"), third.clone()];
-    let report = office.replace_many(&inputs, "Alpha", "Omega", &ReplaceOptions::default()).expect("replace batch");
+    let report = office
+        .replace_many(&inputs, "Alpha", "Omega", &ReplaceOptions { in_place: true, ..ReplaceOptions::default() })
+        .expect("replace batch");
     assert_eq!(report["updated"], json!(2));
     assert_eq!(report["failed"], json!(1));
     let results = report["results"].as_array().expect("results array");
@@ -1145,6 +1231,266 @@ fn replace_many_survives_a_mid_batch_failure_without_leaked_artifacts() {
         .collect();
     names.sort();
     assert_eq!(names, vec!["a.md".to_owned(), "c.md".to_owned()]);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn replace_cli_previews_by_default_and_rejects_ambiguous_output_modes() {
+    let dir = std::env::temp_dir().join(format!("open-office-replace-cli-{}", std::process::id()));
+    fs::create_dir_all(&dir).expect("temp dir");
+    let source = dir.join("cli.md");
+    fs::write(&source, b"Acme\n").expect("write source");
+    let binary = env!("CARGO_BIN_EXE_open-office");
+    let output = std::process::Command::new(binary)
+        .args(["replace", "--find", "Acme", "--with", "Globex"])
+        .arg(&source)
+        .output()
+        .expect("run CLI preview");
+    assert!(output.status.success(), "preview failed: {}", String::from_utf8_lossy(&output.stderr));
+    let report: Value = serde_json::from_slice(&output.stdout).expect("JSON report");
+    assert_eq!(report["dryRun"], json!(true));
+    assert_eq!(report["writeAuthorized"], json!(false));
+    assert_eq!(fs::read(&source).expect("source bytes"), b"Acme\n");
+
+    let output = std::process::Command::new(binary)
+        .args(["replace", "--find", "Acme", "--with", "Globex", "--in-place", "--output", "other.md"])
+        .arg(&source)
+        .output()
+        .expect("run conflicting CLI");
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("unsupported-option"), "unexpected stderr: {stderr}");
+    assert_eq!(fs::read(&source).expect("source bytes after usage error"), b"Acme\n");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn replace_defaults_to_preview_and_only_explicit_in_place_changes_source() {
+    assert_eq!(sha256_hex(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    let office = Office::new();
+    let dir = std::env::temp_dir().join(format!("open-office-replace-default-preview-{}", std::process::id()));
+    fs::create_dir_all(&dir).expect("temp dir");
+    let source = dir.join("notes.md");
+    let original = b"# Title\n\nAcme corp.\n";
+    fs::write(&source, original).expect("write markdown");
+    let before = sha256_hex(&fs::read(&source).expect("read source"));
+
+    let preview = office.replace(&source, "Acme", "Globex", &ReplaceOptions::default()).expect("default preview");
+    assert_eq!(preview["replaced"], json!(1));
+    assert_eq!(preview["dryRun"], json!(true));
+    assert_eq!(preview["writeAuthorized"], json!(false));
+    assert_eq!(preview["inPlace"], json!(false));
+    assert_eq!(preview["target"], Value::Null);
+    assert_eq!(preview["saved"], Value::Null);
+    assert_eq!(sha256_hex(&fs::read(&source).expect("read source")), before);
+
+    let dry_output = dir.join("dry-output.md");
+    let dry = office
+        .replace(
+            &source,
+            "Acme",
+            "Globex",
+            &ReplaceOptions { output: Some(dry_output.clone()), dry_run: true, ..Default::default() },
+        )
+        .expect("dry run with output selection");
+    assert_eq!(dry["dryRun"], json!(true));
+    assert_eq!(dry["writeAuthorized"], json!(false));
+    assert_eq!(dry["output"], json!(dry_output.display().to_string()));
+    assert_eq!(dry["target"], Value::Null);
+    assert!(!dry_output.exists(), "dry-run must not create the selected output");
+
+    let written = office
+        .replace(&source, "Acme", "Globex", &ReplaceOptions { in_place: true, ..Default::default() })
+        .expect("explicit in-place replace");
+    assert_eq!(written["dryRun"], json!(false));
+    assert_eq!(written["writeAuthorized"], json!(true));
+    assert_eq!(written["target"], json!(source.display().to_string()));
+    assert_eq!(written["saved"]["target"], json!(source.display().to_string()));
+    let after = fs::read(&source).expect("read changed source");
+    assert_ne!(sha256_hex(&after), before);
+    assert!(String::from_utf8(after).expect("utf8").contains("Globex corp."));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn replace_output_preserves_source_and_requires_overwrite_for_existing_target() {
+    let office = Office::new();
+    let dir = std::env::temp_dir().join(format!("open-office-replace-output-{}", std::process::id()));
+    fs::create_dir_all(&dir).expect("temp dir");
+    let source = dir.join("original.md");
+    fs::write(&source, b"Acme original\n").expect("write source");
+    let original = fs::read(&source).expect("read original");
+    let output = dir.join("revised.md");
+    let options = ReplaceOptions { output: Some(output.clone()), ..Default::default() };
+
+    let report = office.replace(&source, "Acme", "Globex", &options).expect("write separate output");
+    assert_eq!(report["dryRun"], json!(false));
+    assert_eq!(report["target"], json!(output.display().to_string()));
+    assert_eq!(report["saved"]["target"], json!(output.display().to_string()));
+    assert_eq!(fs::read(&source).expect("source bytes"), original, "--output never modifies the source");
+    assert!(String::from_utf8(fs::read(&output).expect("output")).expect("utf8").contains("Globex original"));
+
+    fs::write(&output, b"existing sentinel").expect("seed existing output");
+    let error = office.replace(&source, "Acme", "Globex", &options).expect_err("existing output needs overwrite");
+    assert_eq!(error.code(), "target-exists");
+    assert_eq!(fs::read(&output).expect("unchanged target"), b"existing sentinel");
+    assert_eq!(fs::read(&source).expect("unchanged source"), original);
+
+    let overwritten = office
+        .replace(&source, "Acme", "Globex", &ReplaceOptions { overwrite: true, ..options.clone() })
+        .expect("overwrite output");
+    assert_eq!(overwritten["replaced"], json!(1));
+    assert!(String::from_utf8(fs::read(&output).expect("output")).expect("utf8").contains("Globex original"));
+
+    let conflicting = office
+        .replace(&source, "Acme", "X", &ReplaceOptions { in_place: true, output: Some(dir.join("x.md")), ..Default::default() })
+        .expect_err("in-place and output are exclusive");
+    assert_eq!(conflicting.code(), "unsupported-option");
+
+    let wrong_extension = office
+        .replace(&source, "Acme", "X", &ReplaceOptions { output: Some(dir.join("revised.docx")), ..Default::default() })
+        .expect_err("an output extension cannot change the source format implicitly");
+    assert_eq!(wrong_extension.code(), "unsupported-option");
+    assert!(!dir.join("revised.docx").exists());
+    assert_eq!(fs::read(&source).expect("source unchanged"), original);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn replace_batch_rejects_duplicate_output_names_before_writing() {
+    let office = Office::new();
+    let dir = std::env::temp_dir().join(format!("open-office-replace-duplicate-names-{}", std::process::id()));
+    let first_dir = dir.join("one");
+    let second_dir = dir.join("two");
+    let out_dir = dir.join("out");
+    fs::create_dir_all(&first_dir).expect("first input dir");
+    fs::create_dir_all(&second_dir).expect("second input dir");
+    let first = first_dir.join("same.md");
+    let second = second_dir.join("same.md");
+    fs::write(&first, b"Alpha one\n").expect("first source");
+    fs::write(&second, b"Alpha two\n").expect("second source");
+
+    let error = office
+        .replace_many(
+            &[first.clone(), second.clone()],
+            "Alpha",
+            "Omega",
+            &ReplaceOptions { output_dir: Some(out_dir.clone()), ..Default::default() },
+        )
+        .expect_err("two sources cannot share one batch target");
+    assert_eq!(error.code(), "unsupported-option");
+    assert!(!out_dir.exists(), "the conflict is rejected before creating the output directory");
+    assert!(fs::read_to_string(&first).expect("first unchanged").contains("Alpha"));
+    assert!(fs::read_to_string(&second).expect("second unchanged").contains("Alpha"));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn replace_many_out_dir_keeps_source_names_and_continues_after_publish_failure() {
+    let office = Office::new();
+    let dir = std::env::temp_dir().join(format!("open-office-replace-batch-output-{}", std::process::id()));
+    let input_dir = dir.join("inputs");
+    let out_dir = dir.join("revised");
+    fs::create_dir_all(&input_dir).expect("input dir");
+    fs::create_dir_all(&out_dir).expect("output dir");
+    let mut inputs = Vec::new();
+    for name in ["a.md", "b.md", "c.md"] {
+        let path = input_dir.join(name);
+        fs::write(&path, format!("Alpha in {name}\n")).expect("write source");
+        inputs.push(path);
+    }
+    let original_b = fs::read(&inputs[1]).expect("original b");
+    let target_b = out_dir.join("b.md");
+    fs::write(&target_b, b"do not overwrite").expect("seed b target");
+
+    let report = office
+        .replace_many(&inputs, "Alpha", "Omega", &ReplaceOptions { output_dir: Some(out_dir.clone()), ..Default::default() })
+        .expect("batch output");
+    assert_eq!(report["dryRun"], json!(false));
+    assert_eq!(report["writeAuthorized"], json!(true));
+    assert_eq!(report["updated"], json!(2));
+    assert_eq!(report["failed"], json!(1));
+    let results = report["results"].as_array().expect("results");
+    assert_eq!(results.len(), 3);
+    for (index, name) in ["a.md", "b.md", "c.md"].into_iter().enumerate() {
+        assert_eq!(results[index]["target"], json!(out_dir.join(name).display().to_string()));
+        assert_eq!(fs::read(&inputs[index]).expect("source unchanged"), format!("Alpha in {name}\n").as_bytes());
+    }
+    assert_eq!(results[0]["ok"], json!(true));
+    assert_eq!(results[0]["saved"]["target"], json!(out_dir.join("a.md").display().to_string()));
+    assert!(String::from_utf8(fs::read(out_dir.join("a.md")).expect("a output")).expect("utf8").contains("Omega"));
+    assert_eq!(results[1]["ok"], json!(false), "the existing b target fails without overwrite");
+    assert_eq!(results[1]["code"], json!("target-exists"));
+    assert_eq!(fs::read(&target_b).expect("b target untouched"), b"do not overwrite");
+    assert_eq!(fs::read(&inputs[1]).expect("b source untouched"), original_b);
+    assert_eq!(results[2]["ok"], json!(true), "the batch continues after the mid-batch failure");
+    assert!(String::from_utf8(fs::read(out_dir.join("c.md")).expect("c output")).expect("utf8").contains("Omega"));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn replace_refuses_pdf_fidelity_loss_until_accepted_and_publishes_to_output() {
+    let office = Office::new();
+    let dir = std::env::temp_dir().join(format!("open-office-replace-loss-gate-{}", std::process::id()));
+    fs::create_dir_all(&dir).expect("temp dir");
+    let plain = dir.join("plain.pdf");
+    open_pdf_core::create(&open_pdf_core::CreateRequest {
+        out: plain.clone(),
+        pages: vec!["Alpha page".to_string()],
+        overwrite: true,
+        ..Default::default()
+    })
+    .expect("create pdf");
+    let source = dir.join("outlined.pdf");
+    open_pdf_core::set_bookmarks(
+        &plain,
+        &source,
+        &[open_pdf_core::Bookmark { title: "Chapter".to_owned(), page: 1, depth: Some(0) }],
+    )
+    .expect("add outline");
+    let before = fs::read(&source).expect("read outlined source");
+    let output = dir.join("rebuilt.pdf");
+
+    let refused_in_place = office
+        .replace(&source, "Alpha", "First", &ReplaceOptions { in_place: true, ..Default::default() })
+        .expect_err("in-place fidelity loss requires acceptance");
+    assert_eq!(refused_in_place.code(), "losses-not-accepted");
+    assert_eq!(refused_in_place.params().expect("params")["target"], json!(source.display().to_string()));
+    assert_eq!(fs::read(&source).expect("in-place refusal keeps original"), before);
+
+    let error = office
+        .replace(&source, "Alpha", "First", &ReplaceOptions { output: Some(output.clone()), ..Default::default() })
+        .expect_err("known fidelity loss requires acceptance");
+    assert_eq!(error.code(), "losses-not-accepted");
+    let params = error.params().expect("structured loss params");
+    assert_eq!(params["target"], json!(output.display().to_string()));
+    assert!(params["losses"].is_array());
+    assert!(!params["fidelity"].as_array().expect("fidelity array").is_empty());
+    assert_eq!(fs::read(&source).expect("source unchanged"), before);
+    assert!(!output.exists(), "a refused replacement publishes no target");
+    assert_eq!(
+        fs::read_dir(&dir)
+            .expect("read dir")
+            .filter(|entry| { entry.as_ref().is_ok_and(|entry| entry.file_name().to_string_lossy().contains(".replace-")) })
+            .count(),
+        0,
+        "the refused staging file is removed"
+    );
+
+    let report = office
+        .replace(
+            &source,
+            "Alpha",
+            "First",
+            &ReplaceOptions { output: Some(output.clone()), accept_losses: true, ..Default::default() },
+        )
+        .expect("accepted losses publish");
+    assert_eq!(report["replaced"], json!(1));
+    assert_eq!(report["saved"]["target"], json!(output.display().to_string()));
+    assert!(!report["saved"]["report"]["fidelity"].as_array().expect("reported fidelity").is_empty());
+    assert_eq!(fs::read(&source).expect("source remains unchanged"), before);
+    assert!(output.is_file());
+    assert_eq!(office.search(&output, "First page", None).expect("search output")["hits"].as_array().expect("hits").len(), 1);
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -1206,8 +1552,7 @@ fn render_lists_presentation_pages_and_selects_one() {
     assert_eq!(report["pages"].as_array().expect("pages").len(), 2);
     assert!(report["pages"][1]["svg"].as_str().expect("svg").starts_with("<svg"));
 
-    let selected =
-        office.render(&path, &RenderOptions { page: Some(2), ..RenderOptions::default() }).expect("page 2");
+    let selected = office.render(&path, &RenderOptions { page: Some(2), ..RenderOptions::default() }).expect("page 2");
     assert_eq!(selected["pages"].as_array().expect("pages").len(), 1);
     assert_eq!(selected["pages"][0]["index"], json!(1));
 
@@ -1220,27 +1565,29 @@ fn render_lists_presentation_pages_and_selects_one() {
     assert_eq!(ordered["pages"][0]["index"], json!(1), "requested order is kept");
     assert_eq!(ordered["pages"][1]["index"], json!(0));
 
-    let outside =
-        office.render(&path, &RenderOptions { pages: Some("3".to_owned()), ..RenderOptions::default() }).expect_err("pages range");
+    let outside = office
+        .render(&path, &RenderOptions { pages: Some("3".to_owned()), ..RenderOptions::default() })
+        .expect_err("pages range");
     assert_eq!(outside.code(), "invalid-pages");
     let both = office
         .render(&path, &RenderOptions { page: Some(1), pages: Some("1".to_owned()), ..RenderOptions::default() })
         .expect_err("ambiguous selection");
     assert_eq!(both.code(), "unsupported-option");
     let workbook = dir.join("book.oexcel");
-    open_excel_workbook::create(&json!({ "title": "Render" })).map(|created| {
-        let handle = created["handle"].as_u64().expect("handle");
-        open_excel_workbook::save(handle, &workbook, true).expect("save workbook");
-        open_excel_workbook::close(handle).expect("close");
-    }).expect("create workbook");
+    open_excel_workbook::create(&json!({ "title": "Render" }))
+        .map(|created| {
+            let handle = created["handle"].as_u64().expect("handle");
+            open_excel_workbook::save(handle, &workbook, true).expect("save workbook");
+            open_excel_workbook::close(handle).expect("close");
+        })
+        .expect("create workbook");
     let unsupported = office
         .render(&workbook, &RenderOptions { pages: Some("1".to_owned()), ..RenderOptions::default() })
         .expect_err("pages on a workbook");
     assert_eq!(unsupported.code(), "unsupported-option");
 
     let out = dir.join("one.svg");
-    let error =
-        office.render(&path, &RenderOptions { out: Some(out), ..RenderOptions::default() }).expect_err("ambiguous out");
+    let error = office.render(&path, &RenderOptions { out: Some(out), ..RenderOptions::default() }).expect_err("ambiguous out");
     assert_eq!(error.code(), "multiple-pages");
 
     let preview = dir.join("preview");
@@ -1259,11 +1606,7 @@ fn render_lists_presentation_pages_and_selects_one() {
     let error = office
         .render(
             &path,
-            &RenderOptions {
-                out: Some(dir.join("x.svg")),
-                out_dir: Some(dir.join("y")),
-                ..RenderOptions::default()
-            },
+            &RenderOptions { out: Some(dir.join("x.svg")), out_dir: Some(dir.join("y")), ..RenderOptions::default() },
         )
         .expect_err("mutually exclusive");
     assert_eq!(error.code(), "unsupported-option");
@@ -1419,9 +1762,7 @@ fn metadata_reports_the_title_each_family_stores() {
     assert_eq!(report["metadata"]["title"], json!("Paper"));
     assert_eq!(report["metadata"]["producer"], json!("OpenPDF"));
 
-    let batch = office
-        .metadata_many(&[word.clone(), dir.join("missing.oword"), paper.clone()])
-        .expect("metadata batch");
+    let batch = office.metadata_many(&[word.clone(), dir.join("missing.oword"), paper.clone()]).expect("metadata batch");
     assert_eq!(batch["counted"], json!(2));
     assert_eq!(batch["failed"], json!(1));
     assert_eq!(batch["results"][0]["ok"], json!(true));
@@ -1443,8 +1784,9 @@ fn replace_dry_run_counts_matches_without_writing_any_family() {
     let word = dir.join("notes.md");
     fs::write(&word, b"# Acme\n\nAcme and Acme.\n").expect("write markdown");
     let before = fs::read(&word).expect("read word bytes");
-    let report =
-        office.replace(&word, "Acme", "Globex", &ReplaceOptions { dry_run: true, ..Default::default() }).expect("word dry run");
+    let report = office
+        .replace(&word, "Acme", "Globex", &ReplaceOptions { dry_run: true, in_place: true, ..Default::default() })
+        .expect("word dry run");
     assert_eq!(report["replaced"], json!(3));
     assert_eq!(report["dryRun"], json!(true));
     assert_eq!(report["saved"], Value::Null, "a dry run writes nothing");
@@ -1462,8 +1804,9 @@ fn replace_dry_run_counts_matches_without_writing_any_family() {
     open_excel_workbook::save(handle, &workbook, true).expect("save");
     let _ = open_excel_workbook::close(handle);
     let before = fs::read(&workbook).expect("read workbook bytes");
-    let report =
-        office.replace(&workbook, "Widget", "Gadget", &ReplaceOptions { dry_run: true, ..Default::default() }).expect("excel dry run");
+    let report = office
+        .replace(&workbook, "Widget", "Gadget", &ReplaceOptions { dry_run: true, in_place: true, ..Default::default() })
+        .expect("excel dry run");
     assert_eq!(report["replaced"], json!(1));
     assert_eq!(report["saved"], Value::Null);
     assert_eq!(fs::read(&workbook).expect("read workbook bytes"), before);
@@ -1480,7 +1823,7 @@ fn replace_dry_run_counts_matches_without_writing_any_family() {
     open_ppt_deck::save(&deck, &project, true).expect("save project");
     let before = fs::read(&project).expect("read project bytes");
     let report = office
-        .replace(&project, "Roadmap", "Plan", &ReplaceOptions { dry_run: true, ..Default::default() })
+        .replace(&project, "Roadmap", "Plan", &ReplaceOptions { dry_run: true, in_place: true, ..Default::default() })
         .expect("presentation dry run");
     assert_eq!(report["replaced"], json!(1));
     assert_eq!(report["saved"], Value::Null);
@@ -1495,8 +1838,9 @@ fn replace_dry_run_counts_matches_without_writing_any_family() {
     })
     .expect("create pdf");
     let before = fs::read(&paper).expect("read pdf bytes");
-    let report =
-        office.replace(&paper, "Alpha", "First", &ReplaceOptions { dry_run: true, ..Default::default() }).expect("pdf dry run");
+    let report = office
+        .replace(&paper, "Alpha", "First", &ReplaceOptions { dry_run: true, in_place: true, ..Default::default() })
+        .expect("pdf dry run");
     assert_eq!(report["replaced"], json!(1));
     assert_eq!(report["saved"], Value::Null);
     assert_eq!(fs::read(&paper).expect("read pdf bytes"), before, "a PDF dry run publishes nothing");
@@ -1510,7 +1854,12 @@ fn replace_dry_run_counts_matches_without_writing_any_family() {
 
     let word_before = fs::read(&word).expect("read word bytes");
     let batch = office
-        .replace_many(&[word.clone(), workbook.clone()], "Acme", "Globex", &ReplaceOptions { dry_run: true, ..Default::default() })
+        .replace_many(
+            &[word.clone(), workbook.clone()],
+            "Acme",
+            "Globex",
+            &ReplaceOptions { dry_run: true, in_place: true, ..Default::default() },
+        )
         .expect("batch dry run");
     assert_eq!(batch["dryRun"], json!(true));
     assert_eq!(batch["updated"], json!(2));
@@ -1687,7 +2036,10 @@ fn extract_writes_plain_text_for_every_family() {
     assert!(document["bytes"].as_u64().expect("bytes") > 0);
     assert!(document["losses"].as_array().expect("losses").is_empty());
     let markdown_text = fs::read_to_string(dir.join("source.md")).expect("read pdf text");
-    assert!(markdown_text.contains("Alpha page") && markdown_text.contains("Beta page"), "both pages were extracted: {markdown_text}");
+    assert!(
+        markdown_text.contains("Alpha page") && markdown_text.contains("Beta page"),
+        "both pages were extracted: {markdown_text}"
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -1779,7 +2131,12 @@ fn routed_engine_failures_keep_the_engine_stable_code_and_params() {
     assert_eq!(single.params(), Some(&expected_params));
 
     let report = office
-        .replace_many(std::slice::from_ref(&empty_package), "Alpha", "Omega", &ReplaceOptions::default())
+        .replace_many(
+            std::slice::from_ref(&empty_package),
+            "Alpha",
+            "Omega",
+            &ReplaceOptions { in_place: true, ..ReplaceOptions::default() },
+        )
         .expect("replace batch");
     let results = report["results"].as_array().expect("results array");
     assert_eq!(results[0]["ok"], json!(false));
@@ -1824,7 +2181,8 @@ fn publish_refuses_existing_target_and_leaves_it_untouched() {
     let target = dir.join("page-1.svg");
     fs::write(&target, b"<svg>old</svg>").expect("seed target");
 
-    let error = publish_output(&target, b"<svg>new</svg>", false, WriteFailureCode::Unwritable).expect_err("a same-name target is refused");
+    let error = publish_output(&target, b"<svg>new</svg>", false, WriteOperation::RenderSvg)
+        .expect_err("a same-name target is refused");
     assert_eq!(error.code(), "target-exists");
     assert_eq!(fs::read(&target).expect("read back"), b"<svg>old</svg>", "the refused publish must not touch the target");
     let entries: Vec<PathBuf> = fs::read_dir(&dir).expect("read dir").map(|entry| entry.expect("entry").path()).collect();
@@ -1840,7 +2198,7 @@ fn publish_replaces_existing_target_when_overwrite_is_allowed() {
     let target = dir.join("notes.txt");
     fs::write(&target, b"old text").expect("seed target");
 
-    publish_output(&target, b"new text", true, WriteFailureCode::OutputUnwritable).expect("overwrite publish");
+    publish_output(&target, b"new text", true, WriteOperation::ConvertDocument).expect("overwrite publish");
     assert_eq!(fs::read(&target).expect("read back"), b"new text");
     let entries: Vec<PathBuf> = fs::read_dir(&dir).expect("read dir").map(|entry| entry.expect("entry").path()).collect();
     assert_eq!(entries, vec![target.clone()], "the rename leaves no staging file behind");
@@ -1854,7 +2212,8 @@ fn abandoned_publish_leaves_no_partial_file() {
     fs::create_dir_all(&dir).expect("temp dir");
     let target = dir.join("page-2.svg");
     {
-        let mut publisher = boost_fs::AtomicPublisher::create(&target, boost_fs::PublishOptions::default()).expect("stage the file");
+        let mut publisher =
+            boost_fs::AtomicPublisher::create(&target, boost_fs::PublishOptions::default()).expect("stage the file");
         {
             use std::io::Write;
             publisher.write_all(b"<svg>half written").expect("stage bytes");
@@ -1875,14 +2234,18 @@ fn concurrent_publish_contends_on_one_fresh_target() {
     let first = dir.join("shared.md");
     let second = first.clone();
 
-    let winner = std::thread::spawn(move || publish_output(&first, b"first-payload", false, WriteFailureCode::Unwritable));
-    let loser = std::thread::spawn(move || publish_output(&second, b"second-payload", false, WriteFailureCode::Unwritable));
+    let winner = std::thread::spawn(move || publish_output(&first, b"first-payload", false, WriteOperation::RenderSvg));
+    let loser = std::thread::spawn(move || publish_output(&second, b"second-payload", false, WriteOperation::RenderSvg));
     let outcomes = [winner.join().expect("thread"), loser.join().expect("thread")];
 
-    assert_eq!(outcomes.iter().filter(|outcome| outcome.is_ok()).count(), 1, "exactly one publisher claims a fresh same-name target");
+    assert_eq!(
+        outcomes.iter().filter(|outcome| outcome.is_ok()).count(),
+        1,
+        "exactly one publisher claims a fresh same-name target"
+    );
     let refused = outcomes.iter().find(|outcome| outcome.is_err()).expect("one publish refused");
-    assert_eq!(refused.as_ref().err().expect("error").code(), "target-exists");
-    let bytes = fs::read(&dir.join("shared.md")).expect("winner bytes");
+    assert_eq!(refused.as_ref().expect_err("error").code(), "target-exists");
+    let bytes = fs::read(dir.join("shared.md")).expect("winner bytes");
     assert!(bytes == b"first-payload" || bytes == b"second-payload", "the winner file is complete, never mixed");
     assert_eq!(fs::read_dir(&dir).expect("read dir").count(), 1, "the loser leaves no staging file");
 
@@ -1929,7 +2292,9 @@ fn single_binary_open_edit_save_reopen_across_four_families() {
     assert_eq!(opened["readable"], json!(true));
     assert_eq!(office.search(&docx, "Acme", None).expect("search before")["hits"].as_array().expect("hits").len(), 1);
 
-    let report = office.replace(&docx, "Acme", "Globex", &ReplaceOptions::default()).expect("replace docx");
+    let report = office
+        .replace(&docx, "Acme", "Globex", &ReplaceOptions { in_place: true, accept_losses: true, ..ReplaceOptions::default() })
+        .expect("replace docx");
     assert_eq!(report["kind"], json!("word"));
     assert_eq!(report["replaced"], json!(1));
     assert_eq!(report["saved"]["format"], json!("docx"), "the edit is written back under the same extension");
@@ -1967,7 +2332,9 @@ fn single_binary_open_edit_save_reopen_across_four_families() {
     assert_eq!(opened["readable"], json!(true));
     assert_eq!(office.search(&xlsx, "Widget", None).expect("search before")["hits"].as_array().expect("hits").len(), 2);
 
-    let report = office.replace(&xlsx, "Widget", "Gadget", &ReplaceOptions::default()).expect("replace xlsx");
+    let report = office
+        .replace(&xlsx, "Widget", "Gadget", &ReplaceOptions { in_place: true, ..ReplaceOptions::default() })
+        .expect("replace xlsx");
     assert_eq!(report["kind"], json!("excel"));
     assert_eq!(report["replaced"], json!(2));
     assert_eq!(report["saved"]["format"], json!("xlsx"));
@@ -1999,7 +2366,9 @@ fn single_binary_open_edit_save_reopen_across_four_families() {
     assert_eq!(opened["readable"], json!(true));
     assert_eq!(office.search(&pptx, "Roadmap", None).expect("search before")["hits"].as_array().expect("hits").len(), 2);
 
-    let report = office.replace(&pptx, "Roadmap", "Plan", &ReplaceOptions::default()).expect("replace pptx");
+    let report = office
+        .replace(&pptx, "Roadmap", "Plan", &ReplaceOptions { in_place: true, accept_losses: true, ..ReplaceOptions::default() })
+        .expect("replace pptx");
     assert_eq!(report["kind"], json!("presentation"));
     assert_eq!(report["replaced"], json!(2));
     assert_eq!(report["saved"]["format"], json!("pptx"));
@@ -2034,7 +2403,9 @@ fn single_binary_open_edit_save_reopen_across_four_families() {
     let metadata = office.metadata(&paper).expect("metadata pdf");
     assert_eq!(metadata["metadata"]["title"], json!("Quarterly"));
 
-    let rewritten = office.replace(&paper, "Alpha", "First", &ReplaceOptions::default()).expect("replace pdf text");
+    let rewritten = office
+        .replace(&paper, "Alpha", "First", &ReplaceOptions { in_place: true, ..ReplaceOptions::default() })
+        .expect("replace pdf text");
     assert_eq!(rewritten["kind"], json!("pdf"));
     assert_eq!(rewritten["replaced"], json!(1));
     assert_eq!(rewritten["saved"]["format"], json!("pdf"));
@@ -2046,11 +2417,11 @@ fn single_binary_open_edit_save_reopen_across_four_families() {
     assert!(office.search(&paper, "Alpha page", None).expect("search stale pdf")["hits"].as_array().expect("hits").is_empty());
     assert_eq!(office.metadata(&paper).expect("metadata after replace")["metadata"]["title"], json!("Quarterly"));
     let refused = office
-        .replace(&paper, "First", "Primary", &ReplaceOptions { ignore_case: true, ..Default::default() })
+        .replace(&paper, "First", "Primary", &ReplaceOptions { ignore_case: true, in_place: true, ..Default::default() })
         .expect_err("PDF runs carry no case folding");
     assert_eq!(refused.code(), "unsupported-option");
     let refused = office
-        .replace(&paper, "First", "Primary", &ReplaceOptions { limit: Some(1), ..Default::default() })
+        .replace(&paper, "First", "Primary", &ReplaceOptions { limit: Some(1), in_place: true, ..Default::default() })
         .expect_err("PDF replaces every addressable occurrence");
     assert_eq!(refused.code(), "unsupported-option");
 
@@ -2069,19 +2440,29 @@ fn single_binary_open_edit_save_reopen_across_four_families() {
     assert_eq!(outline["outline"]["bookmarks"][0]["title"], json!("Chapter One"));
     assert_eq!(outline["outline"]["bookmarks"][1]["title"], json!("Chapter Two"));
     assert_eq!(outline["outline"]["bookmarks"][1]["depth"], json!(2));
-    assert_eq!(office.search(&marked, "First page", None).expect("search marked pdf")["hits"].as_array().expect("hits").len(), 1);
+    assert_eq!(
+        office.search(&marked, "First page", None).expect("search marked pdf")["hits"].as_array().expect("hits").len(),
+        1
+    );
 
     let extracted = dir.join("paper.md");
     office.convert(&paper, "md", &extracted, false).expect("pdf to markdown");
     let markdown = fs::read_to_string(&extracted).expect("read markdown");
     assert!(markdown.contains("First page") && markdown.contains("Beta page"), "both pages were extracted: {markdown}");
-    let report = office.replace(&extracted, "Beta", "Second", &ReplaceOptions::default()).expect("edit the projection");
+    let report = office
+        .replace(&extracted, "Beta", "Second", &ReplaceOptions { in_place: true, ..ReplaceOptions::default() })
+        .expect("edit the projection");
     assert_eq!(report["kind"], json!("word"));
     assert_eq!(report["replaced"], json!(1));
     let rebuilt = dir.join("rebuilt.pdf");
     office.convert(&extracted, "pdf", &rebuilt, false).expect("markdown back to pdf");
-    assert_eq!(office.search(&rebuilt, "Second page", None).expect("search rebuilt")["hits"].as_array().expect("hits").len(), 1);
-    assert!(office.search(&rebuilt, "Beta page", None).expect("search rebuilt stale")["hits"].as_array().expect("hits").is_empty());
+    assert_eq!(
+        office.search(&rebuilt, "Second page", None).expect("search rebuilt")["hits"].as_array().expect("hits").len(),
+        1
+    );
+    assert!(
+        office.search(&rebuilt, "Beta page", None).expect("search rebuilt stale")["hits"].as_array().expect("hits").is_empty()
+    );
     let stats = office.stats(&rebuilt).expect("stats rebuilt");
     assert!(stats["stats"]["pages"].as_u64().expect("pages") >= 1, "the rebuilt PDF is a real paged document: {stats}");
 
