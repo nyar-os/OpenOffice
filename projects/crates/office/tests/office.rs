@@ -2147,34 +2147,6 @@ fn routed_engine_failures_keep_the_engine_stable_code_and_params() {
 }
 
 #[test]
-fn replaced_engine_display_text_keeps_host_branch_and_params() {
-    // The host consumes the engine's stable code and frozen parameters only;
-    // the display text is not part of the branch.
-    let code = "session/argument-invalid";
-    let params = json!({ "reason": "page 9 is outside the document", "pages": "9" });
-    let original = open_office::project_engine_failure(code, "page 9 is outside the document", Some(params.clone()));
-    let replaced = open_office::project_engine_failure(code, "被完全替换的本地化文案", Some(params.clone()));
-
-    assert_eq!(original.code(), code);
-    assert_eq!(replaced.code(), original.code(), "rewording the engine message must keep the machine branch");
-    assert_eq!(replaced.params(), original.params(), "rewording the engine message must keep the frozen params");
-    assert_ne!(original.message(), replaced.message(), "the test must actually replace the display text");
-
-    let original_envelope = json!({ "code": original.code(), "params": original.params() });
-    let replaced_envelope = json!({ "code": replaced.code(), "params": replaced.params() });
-    assert_eq!(original_envelope, replaced_envelope);
-}
-
-#[test]
-fn a_non_object_engine_payload_is_dropped() {
-    for payload in [Value::Null, json!("scalar"), json!([1, 2, 3])] {
-        let projected = open_office::project_engine_failure("io/read", "display text", Some(payload));
-        assert_eq!(projected.code(), "io/read");
-        assert_eq!(projected.params(), None, "only a frozen object payload survives projection");
-    }
-}
-
-#[test]
 fn publish_refuses_existing_target_and_leaves_it_untouched() {
     let dir = std::env::temp_dir().join(format!("open-office-publish-refuse-{}", std::process::id()));
     fs::create_dir_all(&dir).expect("temp dir");

@@ -2729,19 +2729,14 @@ pub fn publish_output(path: &Path, bytes: &[u8], overwrite: bool, operation: Wri
 /// the engine's stable code and frozen parameters pass through unchanged. The
 /// message is display-only, so replacing it never changes the machine branch or
 /// the parameters a caller receives.
-#[doc(hidden)]
-pub fn project_engine_failure(code: &str, message: impl Into<String>, params: Option<Value>) -> OfficeError {
-    OfficeError {
-        message: message.into(),
-        usage: false,
-        code: code.to_owned(),
-        params: params.as_ref().and_then(frozen_params),
-    }
-}
-
 /// Wraps an engine failure, keeping its stable code and frozen parameters.
 fn engine(error: impl EngineFailure) -> OfficeError {
-    project_engine_failure(error.stable_code(), error.stable_message(), error.stable_params())
+    OfficeError {
+        message: error.stable_message(),
+        usage: false,
+        code: error.stable_code().to_owned(),
+        params: error.stable_params().as_ref().and_then(frozen_params),
+    }
 }
 
 /// Wraps a PDF failure, lifting the upstream error into the product-surface type.
@@ -2981,6 +2976,26 @@ mod tests {
         let (losses, fidelity) = replacement_losses(&nested);
         assert_eq!(losses[0]["code"], json!("nested"));
         assert_eq!(fidelity[0]["code"], json!("pdf"));
+    }
+
+    #[test]
+    fn concrete_engine_failure_derives_suite_code_and_params() {
+        let failure = open_word_document::ServiceError::argument("page 9 is outside the document");
+        let expected_code = failure.code().to_owned();
+        let expected_params = failure.params().to_json();
+        let projected = engine(failure);
+        assert_eq!(projected.code(), expected_code);
+        assert_eq!(projected.params(), frozen_params(&expected_params).as_ref());
+        assert!(!projected.message().is_empty());
+    }
+
+    #[test]
+    fn non_object_engine_params_are_dropped() {
+        for payload in [Value::Null, json!("scalar"), json!([1, 2, 3])] {
+            assert_eq!(frozen_params(&payload), None, "only a frozen object payload survives projection");
+        }
+        let object = json!({ "reason": "invalid page" });
+        assert_eq!(frozen_params(&object), Some(object));
     }
 
     #[test]
